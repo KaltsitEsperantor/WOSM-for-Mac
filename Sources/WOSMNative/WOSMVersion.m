@@ -1,0 +1,5 @@
+#import "WOSMVersion.h"
+
+NSString *WOSMNativeVersionString(void) {
+    return @"0.5.2";
+}
