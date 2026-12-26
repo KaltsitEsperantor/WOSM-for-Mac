@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Mirrors `WPF_OpenStreetmap_Editor.Models.GeoPoint`. The field order in the
 /// initializer follows the original constructor `(Longitude, Latitude)`.
-public struct GeoPoint: Hashable, CustomStringConvertible {
+public struct GeoPoint: Hashable, Codable, CustomStringConvertible {
     public var longitude: Double
     public var latitude: Double
 
@@ -22,6 +22,12 @@ public struct GeoPoint: Hashable, CustomStringConvertible {
 
     public var description: String {
         "GeoPoint(longitude: \(longitude), latitude: \(latitude))"
+    }
+
+    /// JSON uses the same PascalCase names as the original .NET serializer.
+    private enum CodingKeys: String, CodingKey {
+        case longitude = "Longitude"
+        case latitude = "Latitude"
     }
 }
 

@@ -14,6 +14,9 @@ public enum AppInfo {
 
     /// URL of a resource subdirectory (e.g. "Assets", "Localization", "Themes").
     public static func resourceDirectory(_ name: String) -> URL? {
-        resources.url(forResource: name, withExtension: nil)
+        if let url = resources.url(forResource: name, withExtension: nil, subdirectory: "Resources") {
+            return url
+        }
+        return resources.url(forResource: name, withExtension: nil)
     }
 }

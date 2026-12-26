@@ -691,13 +691,15 @@ started; `M` begins move, buffer `"m"` only if move started; `E` enters Extrude
 with buffer `"e"`. While buffer non-empty, digits/`x`/`y`/`s`/`d`/`m`/`e`/
 space/`.`/`-`/`+` append (numpad digits too). Backspace removes last char
 (consumed). Pressing `r` with buffer exactly `"r"` (or `m` with `"m"`, `e` with
-`"e"`) parses/applies immediately. Pressing `R` with active rotation (or `M`
-moving, `E` extruding) applies/commits. `Enter`: if buffer non-empty, clear and
-parse (parse failure only refreshes UI); apply: DrawLine → finish draft; Rotate
-with degrees → begin rotation if needed, `ScreenAngleRadians = -deg*π/180`,
-rotate selected by `+deg`, commit forced; Rotate without → commit; Move with
-distance → begin move if needed, reference lat = bounds centre of original
-selection (invalid → cancel/false), `MovePartsByMeters(dm/10)`, commit forced;
+`"e"`) parses/applies immediately. With an empty buffer, `R` while rotation is
+active (or `M` while moving, `E` while extruding) applies/commits. `Enter`: if
+buffer non-empty, clear and parse (parse failure only refreshes UI); apply:
+DrawLine → finish draft; Rotate with degrees → begin rotation if needed
+(requires non-empty selection), `ScreenAngleRadians = -deg*π/180`, rotate
+selected by `+deg`, commit forced; Rotate without → commit; Move with distance
+→ begin move if needed (requires non-empty selection), reference lat = bounds
+centre of original selection (invalid → cancel/false),
+`MovePartsByMeters(dm/10)`, commit forced;
 Move without → commit; Extrude Free → mode Extrude; InnerSquare → side
 `abs(dist)` or 10 dm, add inner square to every selected polygon via one
 `SetFeaturePartsCommand`; X/Y/Segment with distance → segment = hovered via
@@ -872,7 +874,7 @@ applied through the editor.
 | `geometry.self-intersection` | Error | non-adjacent segments intersect (touching counts; polygon treated closed; skip adjacent + segment 0 vs last when closed) | feature / way (way only when all node ids resolve) | `Geometry intersects itself.` / `Way intersects itself.` | none |
 | `relation.missing-member` | Error | member id absent | relation | `Relation member {type}/{id} does not exist.` (lowercase type) | none |
 | `relation.duplicate-member` | Warning | full member record (type,id,role) repeats; one issue per group | relation | `Relation contains duplicate member {type}/{id}.` | none |
-| `relation.invalid-multipolygon-role` | Error | tag `type=multipolygon` (ignore case) and member not Way or role not `""/outer/inner` | relation | `Multipolygon member {type}/{id} has invalid role '{role}'.` | none |
+| `relation.invalid-multipolygon-role` | Error | tag `type=multipolygon` (ignore case) and member not Way or role not in `{"", "outer", "inner"}` | relation | `Multipolygon member {type}/{id} has invalid role '{role}'.` | none |
 | `topology.duplicate-nodes` | Warning | ≥2 validated point features share `Parts[0][0]`; or ≥2 dataset nodes with valid point share exact coordinate | first feature / `Node(ids[0])` (ids sorted) | `{n} point features share the same position.` / `{n} nodes share the same position ({ids}).` | none |
 | `topology.untagged-way` | Warning | feature: non-Point, attrs empty, Osm nil or Way, validated, not a relation Way member; way: tags empty, not relation Way member | feature / way | `Way has no tags and is not a member of any relation.` | none |
 | `topology.untagged-node` | Warning | node tags empty, not in any way `NodeIds`, not relation Node member | node | `Node has no tags and is not referenced by any way or relation.` | none |
@@ -922,15 +924,15 @@ suppress; `bridge=no` does not. Performance test: 2000 random segments < 5 s.
 ## 13. Relation editing (`RelationEditService`, commands)
 
 `ToMemberType`/`ToPrimitiveType` map enums (unknown primitive → nil; unknown
-member → Node). `MembersEqual` = count + every record equal. `SyncRelationFeature
-Geometry(dataset, relation, feature)`: `featureFrom = OsmDocumentSync.
-CreateRelationFeature(dataset, relation)`; if non-nil replace `Parts` with its
-parts and set `GeometryType = Polygon`; if nil clear `Parts` and leave type
-unchanged; invalidate. `CreateRelationFeature`: only area relations (see
-multipolygon rules); parts = for each member in order: Way, role not `inner`
-(ignore case), way exists, resolved points count > 3 and closed; attributes =
-relation tags; `Id = "osm-relation-{id}"`, Osm = `(Relation, id, version)`;
-nil if no parts.
+member → Node). `MembersEqual` = count + every record equal.
+`SyncRelationFeatureGeometry(dataset, relation, feature)`: calls
+`OsmDocumentSync.CreateRelationFeature(dataset, relation)`; if non-nil replaces
+`Parts` with its parts and sets `GeometryType = Polygon`; if nil clears `Parts`
+and leaves type unchanged; invalidates. `CreateRelationFeature`: renderable
+only when relation `type` tag equals `multipolygon` or `boundary` (ignore case);
+parts = for each member in order: Way, role not `inner` (ignore case), way
+exists, resolved points count > 3 and closed; attributes = relation tags;
+`Id = "osm-relation-{id}"`, Osm = `(Relation, id, version)`; nil if no parts.
 
 `SetRelationMembersCommand` (see §2): requires document.Osm + feature.Osm +
 relation; false when members unchanged; adds second outer → 2 parts; undo
@@ -955,7 +957,7 @@ feature; no Osm → false; undo removes both.
 | `GeometryAlignServiceTests` | Circle: mean radius, angles 1e-9, closed; 2 distinct fails `three distinct`. Line: endpoints unchanged, interiors on chord (1e-6 m); ring → `open line`; 2 pts → `three vertices`. Distribute equal spacing, chord; ring rejected. Mirror bbox reflection, involution 1e-9, shared axis for hole, single vertex unchanged. CreateCircle square → 17 closed on radius incl. corners, equal spacing; arc radius 50 ±1e-3; collinear fails; 2 pts diameter with ring[8]=second; duplicate fails; min count 2 throws; empty fails; no mutation. |
 | `BuildingRectangleServiceTests` | §7 cases (perpendicular rect, signed depth, parallel pointer, rotated edge, degenerate false/empty). |
 | `BezierPenPathTests` | Straight cubic `[A,C]`; overshoot >2; arc within tol+1e-6 / on-curve 1e-3; tighter → more; 1e-9 → 4097; flatten 2 corners `[A,B]`, curved spans, closed return, dedup, <2 anchors; SetLastHandle mirror & corner restore & empty throws; RemoveLast/Clear/live view; FlattenPending; invalid tolerance throws in all three entry points. |
-| `DrawSnapServiceTests` | §8.3 (vertex beats closer segment, nearest vertex/segment, point, round-trip 1e-6, closing vertex → 0, hidden/excluded, tolerance). |
+| `DrawSnapServiceTests` | §8 (`DrawSnapService`: vertex beats closer segment, nearest vertex/segment, point, round-trip 1e-6, closing vertex → 0, hidden/excluded, tolerance). |
 | `SimilarFeatureSelectorTests` | §11 cases (primary priority, similarity, chain, hidden bridge, OSM node drift, point seed). |
 | `VectorMapInteractionTests` | Display offset round-trip 1e-8; hit with transform and pan `(36,-24)`; point beats polygon; vertex/segment indices; FindNear cases (vertex, along segment 6 px, polygon interior, 20 px out, hidden, duplicate-order); rect normalization; wheel cases; pan centre -90; zoom anchor 1e-8. |
 | `EditKeyboardCommandParserTests` | §9 table (`r 20`, `r-15.5`, `m x 2`, `mx20y20`, `m y-3 x4dm`, `ex`, `ey`, `es`, `ess`, `ex10`, `ey-5`, `a/r/m/e`). |
@@ -963,9 +965,9 @@ feature; no Osm → false; undo removes both.
 | `TopologyValidationRulesTests` | Exact messages `"3 nodes share the same position (1, 2, 3)."`, `"7 nodes ... (1, 2, 3, 4, 5, …)."`; point-feature coincidence target = first feature; feature coinciding with node ignored; untagged way/node targets; highway cases above incl. `2.0 m` and `0.0 m`; crossing target `"100"`; levels; no-dataset skip; 2000 segments < 5 s; default service includes 3 topology rules. |
 | `RelationEditCommandsTests` | §13 cases. |
 | `FeatureFilterServiceTests` | `amenity=cafe` Dim + `corner` Hide → hidden+dim, ids `["poi","named"]`; inverse + disabled → hidden only `["non-buildings"]`; no match returns same `Visible`; EvaluateAll by id. |
-| `FeatureSearchServiceTests` | §8.5 examples. |
+| `FeatureSearchServiceTests` | §8 (`FeatureSearchService`) examples. |
 | `ReferenceImageGeometryTests` | Rectangle valid, crossed/concave/invalid coord/collinear invalid; aspect 2.0 preserved (1e-6) at zoom 12 1000×800; triangle transform 1e-8; scale-from-opposite cases incl. rotated + clamped no-flip; corner hit index 2 at radius 8; ContainsPoint. |
-| `GeoMeasurementTests` | 1° lat ≈ 111195 m; 1° lon half at 60°; bearings 0/90/180/270; lengths; 100 m square area ≈ 10000 ±100 at lat 0/50; closure/winding ignored; <3 distinct → 0; format cases §1.5; Measure totals/vertices/area 9600, open ring 400, inverted 0, empty zeros. |
+| `GeoMeasurementTests` | 1° lat ≈ 111195 m; 1° lon half at 60°; bearings 0/90/180/270; lengths; 100 m square area ≈ 10000 ±100 at lat 0/50; closure/winding ignored; <3 distinct → 0; format cases in §1 (`GeoMeasurement`); Measure totals/vertices/area 9600, open ring 400, inverted 0, empty zeros. |
 | `MapFeatureLabelerTests` | name; road name+ref order; ref-only; case-insensitive key; `name:zh`; `ref:CN:national/provincial/county`, `unsigned_ref`. |
 | `PatchFeaturesAttributesCommandTests` | Set/remove/undo/redo; no-op false; blank keys; out-of-document skipped; per-feature patch one history entry. |
 | `VertexShareIndexTests` / `SharedVertexLocatorTests` | Index lookup `(10,20), node 2` → 3 targets in order; followers exclude edited; ring closure maintained; changed vertex count skipped; stale-ref audit (`[p0,moved,p3]`, never index 2); `TryGetOsmNodeId` false after edit/insert; node-id drift to point feature; closing idx → 0; self included; invalid index empty. |
@@ -1007,16 +1009,7 @@ protocol EditCommand: AnyObject {
 }
 ```
 
-Use `CGPoint`/`CGSize`/`CGRect` for screen types in `GeoViewportProjection` and
-`VectorMapInteraction`; keep geometry in `Double`. Keep `MapFeature`/
-`MapDataLayer` as classes with identity `Hashable` (`ObjectIdentifier`) so
-`Set` matches C# reference equality. `GeoPoint` synthesized `Hashable` matches
-C# record-struct semantics; never use tolerance where source uses `==`. Replace
-`Changed` event with a closure (`onChanged`) or `NotificationCenter`. Expose
-`Description` and validation messages verbatim. Use ObjC/AppKit for events,
-menus, `NSPasteboard` (feature clipboard in an internal store, not archived
-model objects), and any `@objc` bridge (`NSObject` subclasses); keep model and
-commands Swift.
+Use `CGPoint`/`CGSize`/`CGRect` for screen types; geometry stays `Double`. Keep `MapFeature`/`MapDataLayer` as classes with identity `Hashable` (`ObjectIdentifier`) for C# reference equality. `GeoPoint` synthesized `Hashable` matches C# record-struct semantics; never use tolerance where source uses `==`. Replace `Changed` with a closure (`onChanged`) or `NotificationCenter`. Expose `Description` and validation messages verbatim. Use ObjC/AppKit for events, menus, `NSPasteboard` (feature clipboard in an internal store, not archived model objects), and any `@objc` bridge (`NSObject` subclasses); keep model/commands Swift.
 
 ### 15.2 macOS 10.13 constraints
 
@@ -1029,25 +1022,10 @@ commands Swift.
   mode appearance (10.14+), unified compact toolbar (11+), diffable table views
   (11+). Use `NSToolbar`, asset catalogs, `NSTrackingArea` (10.5+), `NSCursor`,
   `NSMenu`.
-- Map view: `NSView` subclass, `isFlipped = true`, `acceptsFirstResponder =
-  true`, tracking area `.activeInKeyWindow/.mouseMoved/.inVisibleRect`, overrides
-  `mouseDown/mouseDragged/mouseUp/rightMouseDown/rightMouseUp/scrollWheel/
-  keyDown/mouseMoved/mouseExited`; convert `NSEvent.locationInWindow` with
-  `convert(_:from:)`.
-- Key mapping: `Ctrl` → `.command`, Alt → `.option`; plain-letter shortcuts only
-  when first responder is not a text editor; `Backspace` keyCode 51, forward
-  delete 117, Return 36 / numpad Enter 76, Esc 53. Map keyCodes/characters, not
-  WPF `Key`. Wire `Cmd+Z` etc. in menus too.
-- Wheel: trackpad deltas are precise/continuous; `ConsumeMouseWheelDelta`
-  accumulates partial deltas into 120-unit steps, while MainWindow's wheel
-  handler currently zooms one level per event. Decide trackpad behavior
-  explicitly (recommend accumulating to one step per 120 units) and scale using
-  `hasPreciseScrollingDeltas`.
-- Formatting: `NumberFormatter`/`String(format:locale:)` to reproduce
-  `FormatLength`/`FormatArea` and localized `Main.Measure.*`; invariant locale
-  for rule messages.
-- Modal errors: `NSAlert` titled `Main.Menu.Topology`; confirmation
-  `NSAlert` for feature deletion.
+- Map view: `NSView` subclass, `isFlipped = true`, `acceptsFirstResponder = true`, tracking area `.activeInKeyWindow/.mouseMoved/.inVisibleRect`, overrides `mouseDown/mouseDragged/mouseUp/rightMouseDown/rightMouseUp/scrollWheel/keyDown/mouseMoved/mouseExited`; convert `NSEvent.locationInWindow` with `convert(_:from:)`.
+- Key mapping: `Ctrl` → `.command`, Alt → `.option`; plain-letter shortcuts only when first responder is not a text editor; Backspace keyCode 51, forward delete 117, Return 36 / numpad Enter 76, Esc 53. Map keyCodes/characters, not WPF `Key`; wire `Cmd+Z` etc. in menus too.
+- Wheel: trackpad deltas are precise/continuous; `ConsumeMouseWheelDelta` accumulates partial deltas into 120-unit steps, while MainWindow's wheel handler currently zooms one level per event. Decide trackpad behavior explicitly (recommend one step per 120 units) and scale using `hasPreciseScrollingDeltas`.
+- Formatting: `NumberFormatter`/`String(format:locale:)` for `FormatLength`/`FormatArea` and localized `Main.Measure.*`; invariant locale for rule messages. Modal errors: `NSAlert` titled `Main.Menu.Topology`; confirm feature deletion with `NSAlert`.
 
 ### 15.3 Value/reference and parity hazards
 
@@ -1096,21 +1074,7 @@ commands Swift.
 13. **Threading** — commands/previews/undo are main-thread in WPF; confine
     mutations to main or snapshot first. `VertexShareIndex` is immutable
     per-transform; rebuild after edits.
-14. **Quirks to keep (or consciously change)** — `HitTest` ignores holes and
-    ties favor later features; `FindWithin` uses vertices only; `FindNear`
-    polygon test includes closing duplicate and holes; snap ties favor later
-    items; inner-square ring centred on bbox (not clipped); orthogonalize uses
-    global centroid for frame/angle, part centroid for origin; AlignInCircle
-    uses centroid+mean radius (CreateCircle fits Kåsa); CreateCircle vertex
-    count is a minimum density; interactive SegmentNormal constrains screen
-    perpendicular while typed `es<d>` uses geographic left normal (east-pointing
-    positive → north); typed `r<deg>` is CCW while clockwise drag is negative;
-    rotate center and move reference latitude come from selection bounds centre;
-    Split inserts feature after original and duplicates relation members after
-    each match; Combine refuses relation ways; Simplify menu tolerance 1.0 m;
-    `GetPointerGeo` omits pan offsets (zero during transforms); reference image
-    translation wraps longitude pixels and clamps latitude pixels; reference
-    image drag restores corners if settings save fails.
+14. **Quirks** — keep or consciously change the quirks documented in §5, §7–§13: hit/snap ties favor later items; `FindWithin` uses vertices only; `FindNear`/`HitTest` ignore holes; inner square centred on bbox (not clipped); orthogonalize global centroid for frame/angle vs part centroid for origin; AlignInCircle centroid+mean radius (CreateCircle fits Kåsa); CreateCircle vertex count is minimum density; interactive SegmentNormal = screen perpendicular vs typed `es` geographic left normal; typed `r` CCW vs clockwise drag; rotate center/move ref lat = bounds centre; Split/Combine relation rules; menu simplify 1.0 m; `GetPointerGeo` omits pan offsets (zero during transforms); reference-image translation wraps lon pixels/clamps lat pixels and restores corners if settings save fails.
 15. **Localization keys used by this feature** (`Strings.en.xaml`):
     `Main.Mode.Pan/Select/BoxSelect/DrawLine/Rotate/Move/Extrude/Pen/
     BuildBuilding/MagicWand/QuickSelect`, `Main.Topology.Reverse/Split/Combine/
