@@ -147,6 +147,7 @@ final class ModelCoreTests: XCTestCase {
     func testDocumentMarkCleanCapturesOsmHistoryAndClearsSelection() {
         let document = MapDocument()
         let feature = MapFeature(geometryType: .point, parts: [[GeoPoint(longitude: 1, latitude: 2)]])
+        feature.osm = OsmFeatureMetadata(primitiveType: .node, id: 7, version: 1)
         feature.isSelected = true
         document.features.append(feature)
         document.isDirty = true
@@ -158,7 +159,12 @@ final class ModelCoreTests: XCTestCase {
         XCTAssertFalse(feature.isSelected)
         XCTAssertNotNil(document.originalFeatures[feature.id])
         XCTAssertNotNil(document.originalOsm)
+        XCTAssertFalse(document.originalOsm === document.osm) // full history clones the dataset
+
+        // Compact history aliases the live dataset and stores metadata-only feature snapshots.
+        document.markClean(compactOsmHistory: true)
         XCTAssertTrue(document.originalOsm === document.osm)
+        XCTAssertTrue(document.originalFeatures[feature.id]?.parts.isEmpty ?? false)
     }
 
     func testSpatialIndexFindsOnlyIntersectingFeatures() {
