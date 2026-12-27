@@ -5,7 +5,7 @@ CoreGraphics / CoreText，不依赖任何第三方包。
 
 - 原项目：[KaltsitEsperantor/WPF-OpenStreetmap-Editor](https://github.com/KaltsitEsperantor/WPF-OpenStreetmap-Editor)（C# / WPF，Windows）
 - 最低系统：**macOS 10.13 High Sierra**（x86_64，App 内嵌 Swift 运行时，可在无系统 Swift 运行时的旧系统上运行）
-- 当前版本：0.5.2（对应原项目 v0.5.2-beta.1 的移植起点）
+- 当前版本：0.1.0-beta（macOS 原生版首个 Beta 版本，功能对应原项目 v0.5.2-beta.1 的部分能力）
 - 许可：GNU GPL v3.0（见 `LICENSE.txt`）
 
 > 状态：第一阶段可用版本已可运行 —— 瓦片底图 + 矢量数据浏览/编辑/保存 + 基础 OSM 下载。完整 1:1 对齐原项目

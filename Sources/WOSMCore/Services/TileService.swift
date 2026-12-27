@@ -5,7 +5,7 @@ import WOSMNative
 /// Loads tile images for one source: memory cache -> disk cache -> HTTP, with validation,
 /// no-tile markers, in-flight de-duplication and optional parent-tile fallback.
 public final class TileService {
-    public static let defaultUserAgent = "WOSM-macOS/0.5.2"
+    public static let defaultUserAgent = "WOSM-macOS/0.1.0-beta"
     public static let maxTileBytes = TileImageValidator.maxResponseBytes
 
     public let source: TileSource
