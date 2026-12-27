@@ -1,24 +1,221 @@
 import AppKit
 import WOSMCore
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var window: NSWindow?
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var mainWindowController: MainWindowController!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let frame = NSRect(x: 0, y: 0, width: 1024, height: 700)
-        let window = NSWindow(contentRect: frame,
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered,
-                              defer: false)
-        window.title = "\(AppInfo.name) \(AppInfo.version)"
-        let label = NSTextField(labelWithString: "WOSM macOS skeleton — resources: \(AppInfo.resourceDirectory("Assets") != nil)")
-        label.frame = NSRect(x: 20, y: 20, width: 600, height: 24)
-        window.contentView?.addSubview(label)
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        self.window = window
+        let settings = AppSettingsService.load()
+        AppSettingsService.ensureDefaults(settings)
+
+        // Localization and theme must be ready before any window or menu is built.
+        LocalizationService.shared.initialize(settings.languageId)
+        ThemeService.shared.systemAppearanceProvider = {
+            if #available(macOS 10.14, *) {
+                let name = NSApp.effectiveAppearance.name
+                if name == .darkAqua || name == .accessibilityHighContrastDarkAqua { return .dark }
+                return .light
+            }
+            return .light
+        }
+        ThemeService.shared.initialize(themeId: settings.themeId)
+        NotificationCenter.default.addObserver(self, selector: #selector(systemAppearanceChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+
+        mainWindowController = MainWindowController(settings: settings)
+        buildMenuBar()
+        mainWindowController.showWindow(nil)
+        mainWindowController.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+
+        // Developer/CI smoke-test hook: optionally open a file and write a PNG snapshot of the
+        // window contents, then quit. Triggered only through environment variables.
+        let env = ProcessInfo.processInfo.environment
+        if let snapshotPath = env["WOSM_SNAPSHOT_PATH"] {
+            if let file = env["WOSM_OPEN_FILE"], !file.isEmpty {
+                mainWindowController.openFile(path: file)
+            }
+            let delay = Double(env["WOSM_SNAPSHOT_DELAY"] ?? "5") ?? 5
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                if let window = self.mainWindowController.window, let view = window.contentView {
+                    let bounds = view.bounds
+                    if let rep = view.bitmapImageRepForCachingDisplay(in: bounds) {
+                        view.cacheDisplay(in: bounds, to: rep)
+                        if let data = rep.representation(using: .png, properties: [:]) {
+                            try? data.write(to: URL(fileURLWithPath: snapshotPath))
+                        }
+                    }
+                    let directory = (snapshotPath as NSString).deletingPathExtension
+                    try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: nil)
+                    for (name, component) in self.mainWindowController.snapshotComponents() {
+                        component.layoutSubtreeIfNeeded()
+                        let b = component.bounds
+                        guard b.width > 0, b.height > 0, let partRep = component.bitmapImageRepForCachingDisplay(in: b) else { continue }
+                        component.cacheDisplay(in: b, to: partRep)
+                        if let data = partRep.representation(using: .png, properties: [:]) {
+                            try? data.write(to: URL(fileURLWithPath: directory + "/" + name + ".png"))
+                        }
+                    }
+                    let info = "zoom=\(self.mainWindowController.debugZoom) canvas=\(self.mainWindowController.debugCanvasSize) features=\(self.mainWindowController.session.activeLayer.features.count)\n"
+                    try? info.write(toFile: directory + "/info.txt", atomically: true, encoding: .utf8)
+                }
+                NSApp.terminate(nil)
+            }
+        }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    @objc private func systemAppearanceChanged() {
+        // Dark mode switches change the effective appearance on macOS 10.14+; re-apply "system".
+        if ThemeService.shared.themeId == ThemeService.systemThemeId {
+            ThemeService.shared.applyTheme(ThemeService.systemThemeId)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func application(_ sender: NSApplication, openFile filename: String) -> Bool {
+        mainWindowController.openFile(path: filename)
+        return true
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { mainWindowController.showWindow(nil) }
+        return true
+    }
+
+    // MARK: Menu bar
+
+    /// Rebuilds the menu bar (called after a language change).
+    func rebuildMenus() {
+        buildMenuBar()
+    }
+
+    private func buildMenuBar() {
+        let mainMenu = NSMenu()
+        let target = mainWindowController as AnyObject
+
+        // Application menu
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: L10n.f("App.About", AppInfo.name), action: #selector(MainWindowController.showAbout(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let settingsItem = appMenu.addItem(withTitle: L10n.t("Common.Settings") + "…", action: #selector(MainWindowController.openSettings(_:)), keyEquivalent: ",")
+        settingsItem.target = target
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: L10n.t("Menu.Hide") == "Menu.Hide" ? "Hide \(AppInfo.name)" : L10n.t("Menu.Hide"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit \(AppInfo.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        for item in appMenu.items where item.action != #selector(NSApplication.terminate(_:)) && item.target == nil && item.action != #selector(NSApplication.hide(_:)) && item.action != #selector(NSApplication.hideOtherApplications(_:)) && item.action != #selector(NSApplication.unhideAllApplications(_:)) {
+            item.target = item.action == #selector(MainWindowController.showAbout(_:)) || item.action == #selector(MainWindowController.openSettings(_:)) ? mainWindowController : nil
+        }
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        func addMenu(_ title: String, _ build: (NSMenu) -> Void) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title)
+            build(menu)
+            item.submenu = menu
+            mainMenu.addItem(item)
+        }
+
+        func add(_ menu: NSMenu, _ title: String, _ action: Selector?, _ key: String = "", _ modifiers: NSEvent.ModifierFlags = [.command]) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = key.isEmpty ? [] : modifiers
+            item.target = target
+            menu.addItem(item)
+        }
+
+        addMenu(L10n.t("Main.Menu.File")) { menu in
+            add(menu, L10n.t("Main.Menu.New"), #selector(MainWindowController.newDocument(_:)), "n", [.command, .shift])
+            add(menu, L10n.t("Main.Menu.Open") + "…", #selector(MainWindowController.openDocument(_:)), "o")
+            menu.addItem(.separator())
+            add(menu, L10n.t("Common.Save"), #selector(MainWindowController.saveDocument(_:)), "s")
+            add(menu, L10n.t("Main.Menu.SaveAs") + "…", #selector(MainWindowController.saveDocumentAs(_:)), "s", [.command, .shift])
+            add(menu, L10n.t("Main.Menu.ExportGpx") == "Main.Menu.ExportGpx" ? "Export GPX…" : L10n.t("Main.Menu.ExportGpx"), #selector(MainWindowController.exportGpx(_:)), "e")
+            menu.addItem(.separator())
+            add(menu, L10n.t("Osm.Download.Title") + "…", #selector(MainWindowController.showDownloadDialog(_:)), String(UnicodeScalar(NSDownArrowFunctionKey)!), [.command, .shift])
+            add(menu, L10n.t("Main.Menu.AttachOsm") == "Main.Menu.AttachOsm" ? "Open OSM XML…" : L10n.t("Main.Menu.AttachOsm"), #selector(MainWindowController.openDocument(_:)), "o", [.command, .option])
+            menu.addItem(.separator())
+            let closeItem = NSMenuItem(title: L10n.t("Common.Close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+            closeItem.keyEquivalentModifierMask = [.command]
+            closeItem.target = nil
+            menu.addItem(closeItem)
+        }
+
+        addMenu(L10n.t("Main.Menu.Edit")) { menu in
+            add(menu, L10n.t("Main.Menu.Undo"), #selector(MainWindowController.undo(_:)), "z")
+            add(menu, L10n.t("Main.Menu.Redo"), #selector(MainWindowController.redo(_:)), "z", [.command, .shift])
+            menu.addItem(.separator())
+            add(menu, L10n.t("Main.Menu.CopySelected"), #selector(MainWindowController.copyFeatures(_:)), "c")
+            add(menu, L10n.t("Main.Menu.CutSelected") == "Main.Menu.CutSelected" ? "Cut" : L10n.t("Main.Menu.CutSelected"), #selector(MainWindowController.cutFeatures(_:)), "x")
+            add(menu, L10n.t("Main.Menu.PasteFeatures"), #selector(MainWindowController.pasteFeatures(_:)), "v")
+            add(menu, L10n.t("Main.Menu.PasteTags"), #selector(MainWindowController.pasteTags(_:)), "v", [.command, .shift])
+            add(menu, L10n.t("Main.Menu.DuplicateSelected"), #selector(MainWindowController.duplicateFeatures(_:)), "d")
+            menu.addItem(.separator())
+            add(menu, L10n.t("Main.Menu.DeleteSelected"), #selector(MainWindowController.deleteSelection(_:)), "")
+            add(menu, L10n.t("Main.Menu.HideSelected"), #selector(MainWindowController.hideSelected(_:)), "")
+            add(menu, L10n.t("Main.Menu.ShowAll"), #selector(MainWindowController.showAllFeaturesAction(_:)), "")
+            menu.addItem(.separator())
+            add(menu, L10n.t("Main.Menu.SelectAll") == "Main.Menu.SelectAll" ? "Select All" : L10n.t("Main.Menu.SelectAll"), #selector(MainWindowController.selectAllFeatures(_:)), "a")
+        }
+
+        addMenu(L10n.t("Main.Menu.View")) { menu in
+            add(menu, L10n.t("Main.Menu.ZoomIn") == "Main.Menu.ZoomIn" ? "Zoom In" : L10n.t("Main.Menu.ZoomIn"), #selector(MainWindowController.zoomIn(_:)), "+")
+            add(menu, L10n.t("Main.Menu.ZoomOut") == "Main.Menu.ZoomOut" ? "Zoom Out" : L10n.t("Main.Menu.ZoomOut"), #selector(MainWindowController.zoomOut(_:)), "-")
+            add(menu, L10n.t("Main.Menu.FitData"), #selector(MainWindowController.fitToData(_:)), "0")
+            menu.addItem(.separator())
+            add(menu, L10n.t("Main.Menu.TogglePanels"), #selector(MainWindowController.toggleRightPanel(_:)), "p", [.command, .option])
+            add(menu, L10n.t("Main.Menu.ImageryOrder") == "Main.Menu.ImageryOrder" ? "Rotate Imagery Order" : L10n.t("Main.Menu.ImageryOrder"), #selector(MainWindowController.rotateImageryOrder(_:)), "`", [.command, .shift])
+        }
+
+        addMenu(L10n.t("Main.Menu.Tools")) { menu in
+            add(menu, L10n.t("Main.Menu.PenTool") == "Main.Menu.PenTool" ? "Select" : "Select", #selector(MainWindowController.selectTool(_:)), "")
+            add(menu, "Box Select", #selector(MainWindowController.boxSelectTool(_:)), "")
+            add(menu, L10n.t("Main.Menu.DrawLine") == "Main.Menu.DrawLine" ? "Draw Line" : L10n.t("Main.Menu.DrawLine"), #selector(MainWindowController.drawLineTool(_:)), "")
+            add(menu, L10n.t("Main.Menu.DrawArea") == "Main.Menu.DrawArea" ? "Draw Area" : L10n.t("Main.Menu.DrawArea"), #selector(MainWindowController.drawAreaTool(_:)), "")
+            add(menu, L10n.t("Main.Menu.AddPoint") == "Main.Menu.AddPoint" ? "Add Point" : L10n.t("Main.Menu.AddPoint"), #selector(MainWindowController.addPointTool(_:)), "")
+            add(menu, L10n.t("Main.Mode.Move") == "Main.Mode.Move" ? "Move Mode" : L10n.t("Main.Mode.Move"), #selector(MainWindowController.moveTool(_:)), "")
+            add(menu, L10n.t("Main.Mode.Rotate") == "Main.Mode.Rotate" ? "Rotate Mode" : L10n.t("Main.Mode.Rotate"), #selector(MainWindowController.rotateTool(_:)), "")
+            menu.addItem(.separator())
+            add(menu, L10n.t("Main.Menu.OrthogonalizeSelected"), #selector(MainWindowController.orthogonalize(_:)), "")
+            add(menu, L10n.t("Main.Align.Circle"), #selector(MainWindowController.alignCircle(_:)), "")
+            add(menu, L10n.t("Main.Align.Line"), #selector(MainWindowController.alignLine(_:)), "")
+            add(menu, L10n.t("Main.Align.Distribute"), #selector(MainWindowController.distribute(_:)), "")
+            add(menu, L10n.t("Main.Align.Mirror"), #selector(MainWindowController.mirror(_:)), "")
+            add(menu, L10n.t("Main.Align.CreateCircle"), #selector(MainWindowController.createCircle(_:)), "")
+            add(menu, L10n.t("Main.Topology.Simplify"), #selector(MainWindowController.simplify(_:)), "")
+            add(menu, L10n.t("Main.Topology.Reverse"), #selector(MainWindowController.reverseLines(_:)), "")
+            menu.addItem(.separator())
+            add(menu, L10n.t("Common.Settings") + "…", #selector(MainWindowController.openSettings(_:)), ",")
+        }
+
+        addMenu(L10n.t("Main.Menu.Help")) { menu in
+            add(menu, L10n.t("Main.Menu.HelpAbout"), #selector(MainWindowController.showHelp(_:)), "?", [.command, .shift])
+        }
+
+        NSApp.mainMenu = mainMenu
+
+        // App menu items are static titles; refresh them for the active language.
+        if let appMenu = mainMenu.items.first?.submenu {
+            appMenu.items.first?.title = L10n.f("App.About", AppInfo.name)
+            appMenu.items.first?.target = mainWindowController
+            appMenu.items[2].title = L10n.t("Common.Settings") + "…"
+            appMenu.items[2].target = mainWindowController
+        }
+    }
+}
+
+private extension NSMenu {
+    @discardableResult
+    func add(_ title: String, _ action: Selector?, _ key: String = "", _ modifiers: NSEvent.ModifierFlags = [.command]) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = modifiers
+        addItem(item)
+        return item
+    }
 }

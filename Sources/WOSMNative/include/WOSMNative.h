@@ -3,3 +3,4 @@
 #import "wosm_plugin.h"
 #import "WOSMZipArchive.h"
 #import "WOSMDigest.h"
+#import "WOSMImageDecoder.h"

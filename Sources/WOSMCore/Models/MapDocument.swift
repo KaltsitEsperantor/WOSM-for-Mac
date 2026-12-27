@@ -227,6 +227,12 @@ public final class MapDocument {
         set { ensureDataLayer().osm = newValue }
     }
 
+    /// Bounds of the last OSM download on the active layer (nil when not an OSM download).
+    public var downloadBounds: GeoBounds? {
+        get { ensureDataLayer().downloadBounds }
+        set { ensureDataLayer().downloadBounds = newValue }
+    }
+
     public var isDirty: Bool {
         get { dataLayers.contains { $0.isDirty } }
         set { ensureDataLayer().isDirty = newValue }

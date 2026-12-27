@@ -1,7 +1,7 @@
 # 08 — Dialogs, Secondary Windows, Startup Flow and Welcome (macOS Port Spec)
 
 **Audience:** Swift / Objective-C implementers of WOSM for macOS. You are not expected to read the C# source; everything needed to rebuild these windows is below.
-**Target:** macOS 10.13 High Sierra minimum, Swift + AppKit (no SwiftUI, no Combine, no `async`/`await`; see §19).
+**Target:** macOS 10.13 High Sierra minimum, Swift + AppKit (no SwiftUI, no Combine, no `async`/`await`; see §18).
 **Source of truth:** `/Users/wsm/work/WPF-OpenStreetmap-Editor/src/WPF-OpenStreetmap-Editor/` (`https://github.com/KaltsitEsperantor/WPF-OpenStreetmap-Editor`).
 **Cross-references:** `05-osm-network.md` (OAuth/account store §6, revert §5.3, download/upload §14); `06-presets-settings-i18n.md` (settings schema §1, presets §2, localization §4, help/notifications/seasonal §5); `07-main-window-ui.md` (§1.10 dialog table, §5.8–5.9 Settings Appearance + Theme editor, §6 port notes); `09-plugins-cli.md` (plugin host).
 
@@ -24,9 +24,9 @@
 - "Modal" means WPF `ShowDialog()` with `Owner = MainWindow` (or parent dialog); "modeless" means `Show()`. See §19.2 for the AppKit presentation strategy.
 - `Ctrl` in source strings means Windows Control; on macOS shortcuts read ⌘ per 07 §2.6/§6.7.
 - "MessageBox" = WPF `System.Windows.MessageBox.Show`. On macOS use `NSAlert` (§19.3). Button captions OK/Yes/No/Cancel/Close are OS-localized in WPF unless stated; use system-standard captions.
-- Every window calls `ThemeService.ApplyWindowTheme(this)` in its constructor: sets the window font from `Theme.FontFamily` and (Windows only) the dark DWM title bar. On macOS, apply the theme's font/appearance to the window; all `Theme.*Brush` tokens (§19.3) are replaced by the `ThemeManager` colour accessor.
-- `Loc` XAML/binding values update live when `LocalizationService.ApplyLanguage` runs (dynamic resources). On macOS, controllers must implement `refreshLocalizedText()` and observe `.wosmLanguageChanged` (or re-read strings in `viewWillAppear`) — see §18/§19.10.
-- All string formatting uses .NET composite format (`{0:N0}` grouping, `{0:0.####}` fixed decimals, `{0:0.#####}`). Implement a small formatter (§19.10).
+- Every window calls `ThemeService.ApplyWindowTheme(this)` in its constructor: sets the window font from `Theme.FontFamily` and (Windows only) the dark DWM title bar. On macOS, apply the theme's font/appearance to the window; all `Theme.*Brush` tokens (§18.3) are replaced by the `ThemeManager` colour accessor.
+- `Loc` XAML/binding values update live when `LocalizationService.ApplyLanguage` runs (dynamic resources). On macOS, controllers must implement `refreshLocalizedText()` and observe `.wosmLanguageChanged` (or re-read strings in `viewWillAppear`) — see §18/§18.10.
+- All string formatting uses .NET composite format (`{0:N0}` grouping, `{0:0.####}` fixed decimals, `{0:0.#####}`). Implement a small formatter (§18.10).
 - Persistence root on macOS: `~/Library/Application Support/WOSM/` (see 05 §13, 06 §1.1). File names and JSON schemas stay identical (`settings.json`, `layers.json`, `osm.accounts.json`, `plugins.state.json`, `window_state.json`).
 
 ---
@@ -37,7 +37,7 @@
 |---|---|---|---|---|
 | `StartupWindow` | `App.Title` (no title bar) | 760×500, no resize | `App.OnStartup` | Modeless borderless splash; no result |
 | `WelcomeWindow` | `Welcome.Title` (or `"{event} - App.Title"`) | 760×500 / 620 (min 720×470), no resize | `App.OnStartup` (first launch or seasonal); Settings debug previews | Modal dialog over MainWindow; `SelectedAction` (`EditNow`/`Tutorial`) |
-| `SettingsWindow` | `Settings.Title` | 860×660 (min 740×560) | Tools ▸ Settings (`Appearance`); Imagery ▸ Imagery options and Layers ▸ Settings (`Sources`) | Modal; `ResultSettings` + dialog result semantics in §4.1 |
+| `SettingsWindow` | `Settings.Title` | 860×660 (min 740×560) | Tools ▸ Settings (`Appearance`); Imagery ▸ Imagery options and Layers ▸ Settings (`Sources`) | Modal; `ResultSettings` + dialog result semantics in §3.1 |
 | `LayersWindow` | `Layers.Title` | 480×420 | Tools ▸ Layers, Ctrl+N | Modal; no result (calls `MainWindow.LoadLayer`/`LoadMapFromUrl` on Load) |
 | `FeatureTagsWindow` | `FeatureTags.Title` | 560×420 (min 480×320) | Edit tags (Ctrl+T) | Modal; `Tags` dictionary |
 | `DataValidatorWindow` | `DataValidator.Title` | 860×640 (min 680×420) | Tools ▸ Data validator | Modal; fixes applied via undo stack; Locate callback |
