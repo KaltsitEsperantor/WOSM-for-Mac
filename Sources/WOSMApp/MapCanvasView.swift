@@ -31,6 +31,8 @@ final class MapCanvasView: NSView {
     var darkAppearance: Bool = false
     var dataLayerVisible: Bool = true
     var dataLayerOpacity: Double = 1.0
+    /// Whether to hatch the area outside the active data layer's `downloadBounds` (View ▸ Draw boundaries of downloaded data).
+    var showDownloadedArea: Bool = true
 
     var mode: EditorMode = .select {
         didSet {
@@ -288,6 +290,7 @@ final class MapCanvasView: NSView {
         ThemeUI.mapBackground.setFill()
         dirtyRect.intersection(bounds).fill()
         drawTiles(in: context)
+        drawDownloadedArea(in: context)
         drawVectorFeatures(in: context)
         drawDraft(in: context)
         drawBoxSelect(in: context)
@@ -487,168 +490,364 @@ final class MapCanvasView: NSView {
         return features
     }
 
-    private func drawVectorFeatures(in context: NSGraphicsContext) {
-        if !dataLayerVisible || dataLayerOpacity <= 0 { return }
-        let features = visibleDrawFeatures()
-        guard !features.isEmpty else { return }
-        var ordered: [(feature: MapFeature, paint: VectorFeaturePaint)] = []
-        ordered.reserveCapacity(features.count)
-        for feature in features {
-            ordered.append((feature, VectorFeatureStyler.paint(for: feature, dark: darkAppearance)))
-        }
-        ordered.sort { $0.paint.layerOrder < $1.paint.layerOrder }
-        let opacity = CGFloat(dataLayerOpacity)
-        vectorFeaturesDrawnCount += ordered.count
+    // MARK: - Downloaded-area overlay
 
-        // 1. Areas (order 10..50).
-        for entry in ordered where entry.feature.geometryType == .polygon {
-            drawArea(entry.feature, paint: entry.paint, opacity: opacity)
+    /// Draws the orange hatch outside the active data layer's download bounds and a 2 px outline of the bounds
+    /// (original `Theme.DownloadedAreaBrush` = #F08A24; hatch lines 1 px, spacing 14 px, +45°, 0.45 opacity;
+    /// bounds polygon has 24 segments per edge: east along north, south along east, west along south, north along west).
+    private func drawDownloadedArea(in context: NSGraphicsContext) {
+        guard showDownloadedArea else { return }
+        guard let downloadBounds = session.document.downloadBounds, downloadBounds.isValid else { return }
+        let polygon = boundsPolygonPath(downloadBounds)
+        guard !polygon.isEmpty else { return }
+
+        let cg = context.cgContext
+        let brush = VectorRenderPalette.downloadedAreaColor.nsColor(alpha: 1.0)
+        let hatchColor = brush.withAlphaComponent(0.45)
+
+        // Clip to (viewport rect) minus (downloaded bounds polygon) using the even-odd rule.
+        cg.saveGState()
+        let clipPath = CGMutablePath()
+        clipPath.addRect(bounds)
+        clipPath.addPath(polygon.cgPath)
+        cg.addPath(clipPath)
+        cg.clip(using: .evenOdd)
+
+        // Diagonal hatch: lines x + y = 14k (top-right to bottom-left in y-down screen space, +45°).
+        let spacing: CGFloat = 14.0
+        let minSum = bounds.minX + bounds.minY
+        let maxSum = bounds.maxX + bounds.maxY
+        var k = floor(minSum / spacing)
+        let hatch = NSBezierPath()
+        while k * spacing <= maxSum + spacing {
+            let c = k * spacing
+            hatch.move(to: CGPoint(x: c - bounds.minY, y: bounds.minY))
+            hatch.line(to: CGPoint(x: c - bounds.maxY, y: bounds.maxY))
+            k += 1
         }
-        // 2. Lines: casing pass, then stroke pass.
-        for entry in ordered where entry.feature.geometryType == .lineString {
-            drawLine(entry.feature, paint: entry.paint, opacity: opacity, casingPass: true)
-        }
-        for entry in ordered where entry.feature.geometryType == .lineString {
-            drawLine(entry.feature, paint: entry.paint, opacity: opacity, casingPass: false)
-        }
-        // 3. Points with symbols.
-        for entry in ordered where entry.feature.geometryType == .point {
-            drawPoint(entry.feature, paint: entry.paint, opacity: opacity)
-        }
-        // 4. Hovered feature (not selected).
-        if let hovered = hoverFeature, !hovered.isHidden, !hovered.isSelected {
-            drawHover(hovered)
-        }
-        // 5. Labels.
-        if ordered.count <= 800 {
-            drawLabels(ordered, opacity: opacity)
-        }
-        // 6. Selection overlay + 7. vertex handles.
-        drawSelection(in: context)
+        hatchColor.setStroke()
+        hatch.lineWidth = 1.0
+        hatch.lineCapStyle = .butt
+        hatch.stroke()
+        cg.restoreGState()
+
+        // Outline of the bounds polygon: 2 px, round joins.
+        brush.setStroke()
+        polygon.lineWidth = 2.0
+        polygon.lineJoinStyle = .round
+        polygon.lineCapStyle = .butt
+        polygon.stroke()
     }
 
-    private func featurePath(_ feature: MapFeature, closed: Bool) -> NSBezierPath {
-        let path = NSBezierPath()
-        for part in feature.parts {
-            guard let first = part.first else { continue }
-            var last = screenPoint(for: first)
-            path.move(to: last)
-            for point in part.dropFirst() {
-                let p = screenPoint(for: point)
-                // Drop intermediate vertices closer than 0.8 px to the last emitted point; always keep the final vertex.
-                if point != part.last {
-                    let dx = p.x - last.x, dy = p.y - last.y
-                    if dx * dx + dy * dy < 0.64 { continue }
-                }
-                path.line(to: p)
-                last = p
-            }
-            if closed { path.close() }
+    private func boundsPolygonPath(_ bounds: GeoBounds) -> NSBezierPath {
+        let edgeSegments = 24
+        var points: [GeoPoint] = []
+        points.reserveCapacity(edgeSegments * 4 + 1)
+        for index in 0...edgeSegments {
+            let fraction = Double(index) / Double(edgeSegments)
+            points.append(GeoPoint(longitude: bounds.minLongitude + (bounds.maxLongitude - bounds.minLongitude) * fraction, latitude: bounds.maxLatitude))
         }
+        for index in 1...edgeSegments {
+            let fraction = Double(index) / Double(edgeSegments)
+            points.append(GeoPoint(longitude: bounds.maxLongitude, latitude: bounds.maxLatitude - (bounds.maxLatitude - bounds.minLatitude) * fraction))
+        }
+        for index in 1...edgeSegments {
+            let fraction = Double(index) / Double(edgeSegments)
+            points.append(GeoPoint(longitude: bounds.maxLongitude - (bounds.maxLongitude - bounds.minLongitude) * fraction, latitude: bounds.minLatitude))
+        }
+        for index in 1..<edgeSegments {
+            let fraction = Double(index) / Double(edgeSegments)
+            points.append(GeoPoint(longitude: bounds.minLongitude, latitude: bounds.minLatitude + (bounds.maxLatitude - bounds.minLatitude) * fraction))
+        }
+        let path = NSBezierPath()
+        guard let first = points.first else { return path }
+        path.move(to: screenPoint(for: first))
+        for point in points.dropFirst() { path.line(to: screenPoint(for: point)) }
+        path.close()
         return path
     }
 
-    private func drawArea(_ feature: MapFeature, paint: VectorFeaturePaint, opacity: CGFloat) {
-        let path = featurePath(feature, closed: true)
-        path.windingRule = .evenOdd
-        let outline = paint.kind == .building || paint.kind == .builtArea || paint.kind == .genericArea
-        if let fill = paint.fill {
-            fill.nsColor(alpha: paint.fillOpacity * Double(opacity)).setFill()
-            path.fill()
-        }
-        if let stroke = paint.stroke, paint.strokeWidth > 0 {
-            stroke.nsColor(alpha: 0.72 * Double(opacity)).setStroke()
-            path.lineWidth = CGFloat(max(paint.strokeWidth, outline ? 2.4 : 1.3))
-            path.stroke()
-        }
+    // MARK: Vector rendering
+
+    private struct StyledFeature {
+        let feature: MapFeature
+        let paint: VectorFeaturePaint
+        let index: Int
     }
 
-    private func drawLine(_ feature: MapFeature, paint: VectorFeaturePaint, opacity: CGFloat, casingPass: Bool) {
-        if casingPass {
-            guard let casing = paint.casing, paint.casingWidth > paint.strokeWidth else { return }
-            let path = featurePath(feature, closed: false)
-            casing.nsColor(alpha: 0.34 * Double(opacity)).setStroke()
-            path.lineWidth = CGFloat(paint.casingWidth)
-            path.lineCapStyle = .butt
-            path.lineJoinStyle = .miter
-            path.miterLimit = 4
-            path.stroke()
-            return
+    private enum LineDepth {
+        case tunnel
+        case surface
+        case bridge
+    }
+
+
+    private func lineDepth(_ modifiers: VectorFeatureModifier) -> LineDepth {
+        if modifiers.contains(.bridge) { return .bridge }
+        if modifiers.contains(.tunnel) { return .tunnel }
+        return .surface
+    }
+
+    private func drawVectorFeatures(in context: NSGraphicsContext) {
+        if !dataLayerVisible || dataLayerOpacity <= 0 { return }
+        let features = visibleDrawFeatures()
+        let opacity = CGFloat(dataLayerOpacity)
+        var styled: [StyledFeature] = []
+        styled.reserveCapacity(features.count)
+        for (index, feature) in features.enumerated() {
+            styled.append(StyledFeature(feature: feature, paint: VectorFeatureStyler.paint(for: feature, dark: darkAppearance), index: index))
         }
-        guard let stroke = paint.stroke, paint.strokeWidth > 0 else { return }
-        let path = featurePath(feature, closed: false)
-        stroke.nsColor(alpha: 0.72 * Double(opacity)).setStroke()
-        path.lineWidth = CGFloat(paint.strokeWidth)
+        // Stable sort by LayerOrder.
+        styled.sort { left, right in
+            if left.paint.layerOrder != right.paint.layerOrder { return left.paint.layerOrder < right.paint.layerOrder }
+            return left.index < right.index
+        }
+        guard !styled.isEmpty || hoverFeature != nil else { return }
+        vectorFeaturesDrawnCount += styled.count
+
+        // 1. Areas (order 10..50).
+        for entry in styled where entry.paint.renderMode == .area {
+            drawArea(entry.feature, paint: entry.paint, opacity: opacity)
+        }
+        // 2. Line groups in depth order Tunnel → Surface → Bridge.
+        for depth in [LineDepth.tunnel, .surface, .bridge] {
+            let group = styled.filter { $0.paint.renderMode == .line && lineDepth($0.paint.modifiers) == depth }
+            drawLineGroup(group, opacity: opacity)
+        }
+        // 3. Points with symbols (order 200..220).
+        for entry in styled where entry.paint.renderMode == .point {
+            drawPointFeature(entry.feature, paint: entry.paint, opacity: opacity)
+        }
+        // 4. Hovered feature.
+        if let hovered = hoverFeature, !hovered.isHidden {
+            drawHover(hovered, opacity: opacity)
+        }
+        // 5. Labels.
+        drawLabels(styled, opacity: opacity)
+        // 6. Selection overlay + 7. vertex handles.
+        drawSelection(styled, opacity: opacity)
+    }
+
+    /// Builds a polyline for one part, dropping intermediate vertices within 0.8 px of the last emitted point
+    /// (the final vertex is always kept).
+    private func partPath(_ part: [GeoPoint], closed: Bool) -> NSBezierPath {
+        let path = NSBezierPath()
+        guard let first = part.first else { return path }
+        var last = screenPoint(for: first)
+        path.move(to: last)
+        for (offset, point) in part.dropFirst().enumerated() {
+            let p = screenPoint(for: point)
+            let isLast = offset == part.count - 2
+            if !isLast {
+                let dx = p.x - last.x, dy = p.y - last.y
+                if dx * dx + dy * dy < 0.64 { continue }
+            }
+            path.line(to: p)
+            last = p
+        }
+        if closed { path.close() }
+        return path
+    }
+
+    /// Strokes a path with the original pen defaults: flat caps, miter joins (limit 10), optional dash pattern.
+    private func strokePath(_ path: NSBezierPath, color: NSColor, width: CGFloat, dash: [CGFloat]?, phase: CGFloat) {
+        color.setStroke()
+        path.lineWidth = width
         path.lineCapStyle = .butt
         path.lineJoinStyle = .miter
-        path.miterLimit = 4
-        if let dash = paint.dash, !dash.isEmpty {
-            let scaled = dash.map { CGFloat($0 * paint.strokeWidth) }
-            path.setLineDash(scaled, count: scaled.count, phase: 0)
+        path.miterLimit = 10
+        if let dash = dash, !dash.isEmpty {
+            path.setLineDash(dash, count: dash.count, phase: phase)
         } else {
             path.setLineDash(nil, count: 0, phase: 0)
         }
         path.stroke()
     }
 
-    private func drawPoint(_ feature: MapFeature, paint: VectorFeaturePaint, opacity: CGFloat) {
-        guard let point = feature.points.first else { return }
-        let center = screenPoint(for: point)
-        let radius = CGFloat(paint.radius)
-        let rect = NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        let circle = NSBezierPath(ovalIn: rect)
+    private func drawArea(_ feature: MapFeature, paint: VectorFeaturePaint, opacity: CGFloat) {
+        for part in feature.parts where part.count >= 3 {
+            let path = partPath(part, closed: true)
+            path.windingRule = .evenOdd
+            if let fill = paint.fill {
+                fill.nsColor(alpha: paint.fillOpacity * Double(opacity)).setFill()
+                path.fill()
+            }
+            if let stroke = paint.stroke, paint.strokeWidth > 0 {
+                stroke.nsColor(alpha: 0.72 * Double(opacity)).setStroke()
+                path.lineWidth = CGFloat(paint.strokeWidth)
+                path.lineCapStyle = .butt
+                path.lineJoinStyle = .miter
+                path.miterLimit = 10
+                path.setLineDash(nil, count: 0, phase: 0)
+                path.stroke()
+            }
+        }
+    }
+
+    private func drawLineGroup(_ group: [StyledFeature], opacity: CGFloat) {
+        guard !group.isEmpty else { return }
+
+        // a. Structure underlay for bridges (accent @0.9, stroke + 4) and tunnels (building stroke @0.9, stroke + 5).
+        for entry in group {
+            let modifiers = entry.paint.modifiers
+            let isBridge = modifiers.contains(.bridge)
+            let isTunnel = modifiers.contains(.tunnel)
+            guard isBridge || isTunnel else { continue }
+            let color = isBridge
+                ? ThemeUI.accent.withAlphaComponent(0.9 * opacity)
+                : VectorRenderPalette.buildingStrokeColor(dark: darkAppearance).nsColor(alpha: 0.9 * Double(opacity))
+            let width = CGFloat(entry.paint.strokeWidth + (isBridge ? 4.0 : 5.0))
+            for part in entry.feature.parts where part.count >= 2 {
+                strokePath(partPath(part, closed: false), color: color, width: width, dash: nil, phase: 0)
+            }
+        }
+
+        // b. Casing pass (only when casing is wider than the stroke; never dashed).
+        for entry in group {
+            guard let casing = entry.paint.casing, entry.paint.casingWidth > entry.paint.strokeWidth else { continue }
+            let color = casing.nsColor(alpha: 0.34 * Double(opacity))
+            for part in entry.feature.parts where part.count >= 2 {
+                strokePath(partPath(part, closed: false), color: color, width: CGFloat(entry.paint.casingWidth), dash: nil, phase: 0)
+            }
+        }
+
+        // c. Stroke pass (dash values are multiples of the stroke thickness, like WPF DashStyle).
+        for entry in group {
+            guard let stroke = entry.paint.stroke, entry.paint.strokeWidth > 0 else { continue }
+            let color = stroke.nsColor(alpha: 0.72 * Double(opacity))
+            let dash = entry.paint.dash?.map { CGFloat($0 * entry.paint.strokeWidth) }
+            for part in entry.feature.parts where part.count >= 2 {
+                strokePath(partPath(part, closed: false), color: color, width: CGFloat(entry.paint.strokeWidth), dash: dash, phase: 0)
+            }
+        }
+
+        // d. Ford overlay: waterway stroke @0.9, 2 px, dashes [9, 9] offset 9 in thickness units.
+        for entry in group where entry.paint.modifiers.contains(.ford) {
+            let color = VectorRenderPalette.waterwayStrokeColor(dark: darkAppearance).nsColor(alpha: 0.9 * Double(opacity))
+            for part in entry.feature.parts where part.count >= 2 {
+                strokePath(partPath(part, closed: false), color: color, width: 2.0, dash: [18, 18], phase: 18)
+            }
+        }
+
+        // e. Terrain marks: perpendicular ticks for embankments (right side) and cuttings (left side).
+        for entry in group {
+            let modifiers = entry.paint.modifiers
+            let embankment = modifiers.contains(.embankment)
+            let cutting = modifiers.contains(.cutting)
+            guard embankment || cutting else { continue }
+            let casingThickness = entry.paint.casingWidth > entry.paint.strokeWidth ? entry.paint.casingWidth : 0
+            let edgeOffset = CGFloat(max(entry.paint.strokeWidth, casingThickness)) / 2.0
+            let color = ThemeUI.border.withAlphaComponent(0.85 * opacity)
+            for part in entry.feature.parts where part.count >= 2 {
+                if embankment {
+                    strokePath(terrainMarkPath(part, edgeOffset: edgeOffset, side: 1), color: color, width: 1.0, dash: nil, phase: 0)
+                }
+                if cutting {
+                    strokePath(terrainMarkPath(part, edgeOffset: edgeOffset, side: -1), color: color, width: 1.0, dash: nil, phase: 0)
+                }
+            }
+        }
+    }
+
+    /// Perpendicular terrain ticks: length 4.5 px, spacing 12 px (first at 6 px, phase carried across segment joins),
+    /// starting `edgeOffset` from the centreline on the requested side (`+1` right, `-1` left).
+    private func terrainMarkPath(_ part: [GeoPoint], edgeOffset: CGFloat, side: CGFloat) -> NSBezierPath {
+        let spacing: CGFloat = 12.0
+        let markLength: CGFloat = 4.5
+        let path = NSBezierPath()
+        var distanceToNextMark = spacing / 2.0
+        for i in 1..<part.count {
+            let start = screenPoint(for: part[i - 1])
+            let end = screenPoint(for: part[i])
+            let dx = end.x - start.x, dy = end.y - start.y
+            let segmentLength = sqrt(dx * dx + dy * dy)
+            if segmentLength <= 0 { continue }
+            let tx = dx / segmentLength, ty = dy / segmentLength
+            let nx = -ty * side, ny = tx * side
+            var distanceOnSegment = distanceToNextMark
+            while distanceOnSegment <= segmentLength {
+                let cx = start.x + tx * distanceOnSegment
+                let cy = start.y + ty * distanceOnSegment
+                path.move(to: CGPoint(x: cx + nx * edgeOffset, y: cy + ny * edgeOffset))
+                path.line(to: CGPoint(x: cx + nx * (edgeOffset + markLength), y: cy + ny * (edgeOffset + markLength)))
+                distanceOnSegment += spacing
+            }
+            distanceToNextMark = distanceOnSegment - segmentLength
+        }
+        return path
+    }
+
+    private func drawPointFeature(_ feature: MapFeature, paint: VectorFeaturePaint, opacity: CGFloat) {
+        let symbol = PointSymbolRenderer.symbol(for: feature) ?? .circle
+        for part in feature.parts {
+            for point in part {
+                drawPointSymbol(symbol, at: screenPoint(for: point), paint: paint, opacity: opacity)
+            }
+        }
+    }
+
+    private func drawPointSymbol(_ symbol: PointSymbolRenderer.Symbol, at center: CGPoint, paint: VectorFeaturePaint, opacity: CGFloat) {
+        let radius = CGFloat(max(1.0, paint.radius))
+        let circle = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
         if let fill = paint.fill {
             fill.nsColor(alpha: Double(opacity)).setFill()
             circle.fill()
         }
         if let stroke = paint.stroke, paint.strokeWidth > 0 {
-            stroke.nsColor(alpha: 0.9 * Double(opacity)).setStroke()
+            stroke.nsColor(alpha: Double(opacity)).setStroke()
             circle.lineWidth = CGFloat(paint.strokeWidth)
             circle.stroke()
         }
-        if let symbol = PointSymbolRenderer.symbol(for: feature), symbol != .circle, let stroke = paint.stroke {
+        if symbol != .circle, let stroke = paint.stroke {
             let context = NSGraphicsContext.current?.cgContext
             context?.saveGState()
-            PointSymbolRenderer.draw(symbol, at: center, radius: radius, color: stroke.nsColor(alpha: 0.9 * Double(opacity)).cgColor, context: context)
+            PointSymbolRenderer.draw(symbol, at: center, radius: radius, color: stroke.nsColor(alpha: Double(opacity)).cgColor, context: context)
             context?.restoreGState()
         }
     }
 
-    private func drawHover(_ feature: MapFeature) {
-        let paint = VectorFeatureStyler.paint(for: feature, dark: darkAppearance)
-        let width = CGFloat(max(paint.strokeWidth, 2.0))
-        strokeHighlight(feature, paint: paint, color: ThemeUI.accent.withAlphaComponent(0.55), width: width + 6.0)
-        strokeHighlight(feature, paint: paint, color: ThemeUI.accent.withAlphaComponent(0.95), width: 2.0)
-    }
-
-    private func strokeHighlight(_ feature: MapFeature, paint: VectorFeaturePaint, color: NSColor, width: CGFloat) {
-        color.setStroke()
+    private func drawHover(_ feature: MapFeature, opacity: CGFloat) {
+        let fill = ThemeUI.selection.withAlphaComponent(0.18 * opacity)
+        let pen = ThemeUI.accent.withAlphaComponent(0.95 * opacity)
+        let wide = ThemeUI.accent.withAlphaComponent(0.55 * opacity)
         switch feature.geometryType {
         case .point:
-            guard let p = feature.points.first else { return }
-            let c = screenPoint(for: p)
-            let r = max(CGFloat(paint.radius), 5.0) + width / 2
-            let path = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
-            path.lineWidth = width
-            path.stroke()
-        case .polygon, .lineString:
-            let path = featurePath(feature, closed: feature.geometryType == .polygon)
-            path.lineWidth = width
-            path.lineJoinStyle = .round
-            path.lineCapStyle = .round
-            path.stroke()
+            for part in feature.parts {
+                for point in part {
+                    let c = screenPoint(for: point)
+                    let r: CGFloat = 7.0
+                    let circle = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
+                    fill.setFill()
+                    circle.fill()
+                    pen.setStroke()
+                    circle.lineWidth = 2.0
+                    circle.stroke()
+                }
+            }
+        case .lineString:
+            for part in feature.parts where part.count >= 2 {
+                strokePath(partPath(part, closed: false), color: wide, width: 8.0, dash: nil, phase: 0)
+            }
+        case .polygon:
+            for part in feature.parts where part.count >= 3 {
+                let path = partPath(part, closed: true)
+                path.windingRule = .evenOdd
+                strokePath(path, color: wide, width: 8.0, dash: nil, phase: 0)
+            }
         }
     }
 
     // MARK: - Labels (MapFeatureLabeler rules)
 
-    private func labelStrings(for feature: MapFeature) -> [String] {
-        var labels: [String] = []
-        let keys = ["name", "name:zh", "name:zh-Hans", "name:en", "official_name", "short_name", "brand", "operator", "alt_name", "loc_name"]
-        var name: String?
-        for key in keys {
-            if let value = trimmedLabel(feature.attributes[key]) { name = value; break }
-        }
+    private struct FeatureLabel {
+        let text: String
+        let isRef: Bool
+    }
+
+    /// At most two labels per feature in order: name (plain text), then road ref (shield).
+    private func labels(for feature: MapFeature) -> [FeatureLabel] {
+        let nameKeys = ["name", "name:zh", "name:zh-Hans", "name:en", "official_name", "short_name", "brand", "operator", "alt_name", "loc_name"]
+        var name = firstAttributeValue(feature, keys: nameKeys)
         if name == nil {
             for (key, value) in feature.attributes where key.lowercased().hasPrefix("name:") {
                 let suffix = key.dropFirst(5)
@@ -657,20 +856,28 @@ final class MapCanvasView: NSView {
                 }
             }
         }
-        if let name = name { labels.append(name) }
-        if feature.attributes.keys.contains(where: { $0.caseInsensitiveCompare("highway") == .orderedSame }) {
+        var result: [FeatureLabel] = []
+        if let name = name {
+            result.append(FeatureLabel(text: normalizeLabel(name, isRef: false), isRef: false))
+        }
+        let isRoad = feature.attributes.keys.contains(where: { $0.caseInsensitiveCompare("highway") == .orderedSame })
+        if isRoad {
             let refKeys = ["ref", "int_ref", "nat_ref", "national_ref", "reg_ref", "regional_ref", "prov_ref", "province_ref", "county_ref", "local_ref", "route_ref", "unsigned_ref", "destination:ref", "ref:CN:national", "ref:CN:provincial", "ref:CN:county", "ref:cn:national", "ref:cn:provincial", "ref:cn:county"]
-            for key in refKeys {
-                if let raw = trimmedLabel(feature.attributes[key]) {
-                    let ref = raw.split(whereSeparator: { $0 == ";" || $0 == "," }).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: "/")
-                    if !ref.isEmpty, ref.lowercased() != (name ?? "").lowercased() {
-                        labels.append(ref)
-                        break
-                    }
-                }
+            if let ref = firstAttributeValue(feature, keys: refKeys), ref.lowercased() != (name ?? "").lowercased() {
+                result.append(FeatureLabel(text: normalizeLabel(ref, isRef: true), isRef: true))
             }
         }
-        return labels.map(normalizeLabel)
+        return result
+    }
+
+    private func firstAttributeValue(_ feature: MapFeature, keys: [String]) -> String? {
+        for key in keys {
+            if let value = trimmedLabel(feature.attributes[key]) { return value }
+            for (candidate, raw) in feature.attributes where candidate.caseInsensitiveCompare(key) == .orderedSame {
+                if let value = trimmedLabel(raw) { return value }
+            }
+        }
+        return nil
     }
 
     private func trimmedLabel(_ value: String?) -> String? {
@@ -679,21 +886,27 @@ final class MapCanvasView: NSView {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private func normalizeLabel(_ text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func normalizeLabel(_ text: String, isRef: Bool) -> String {
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isRef {
+            trimmed = trimmed.split(whereSeparator: { $0 == ";" || $0 == "," })
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "/")
+        }
         if trimmed.count > 48 {
             return String(trimmed.prefix(45)) + "..."
         }
         return trimmed
     }
 
-    private func drawLabels(_ ordered: [(feature: MapFeature, paint: VectorFeaturePaint)], opacity: CGFloat) {
+    private func drawLabels(_ ordered: [StyledFeature], opacity: CGFloat) {
         let nameFont = NSFont.systemFont(ofSize: 12)
         let refFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
         let textColor = ThemeUI.text.withAlphaComponent(Double(opacity))
         for entry in ordered {
             let feature = entry.feature
-            let labels = labelStrings(for: feature)
+            let labels = labels(for: feature)
             guard !labels.isEmpty else { continue }
             switch feature.geometryType {
             case .point: if zoom < 10 { continue }
@@ -714,10 +927,9 @@ final class MapCanvasView: NSView {
                 anchor = p
             }
             if anchor.x < -100 || anchor.x > bounds.width + 100 || anchor.y < -60 || anchor.y > bounds.height + 60 { continue }
-            let isHighway = feature.attributes.keys.contains(where: { $0.caseInsensitiveCompare("highway") == .orderedSame })
             if labels.count >= 2 {
-                drawNameLabel(labels[0], anchor: anchor, offset: -12, font: nameFont, color: textColor, extraPadding: 1)
-                drawRefShield(labels[1], anchor: anchor, offset: 12, font: refFont, color: textColor, extraPadding: 1, opacity: opacity)
+                drawLabel(labels[0], anchor: anchor, offset: -12, nameFont: nameFont, refFont: refFont, color: textColor, extraPadding: 1, opacity: opacity)
+                drawLabel(labels[1], anchor: anchor, offset: 12, nameFont: nameFont, refFont: refFont, color: textColor, extraPadding: 0, opacity: opacity)
             } else {
                 let offset: CGFloat
                 switch feature.geometryType {
@@ -725,12 +937,17 @@ final class MapCanvasView: NSView {
                 case .lineString: offset = -10
                 case .polygon: offset = -4
                 }
-                if isHighway && feature.geometryType != .point {
-                    drawRefShield(labels[0], anchor: anchor, offset: offset, font: refFont, color: textColor, extraPadding: 0, opacity: opacity)
-                } else {
-                    drawNameLabel(labels[0], anchor: anchor, offset: offset, font: nameFont, color: textColor, extraPadding: 0)
-                }
+                drawLabel(labels[0], anchor: anchor, offset: offset, nameFont: nameFont, refFont: refFont, color: textColor, extraPadding: 0, opacity: opacity)
             }
+        }
+    }
+
+    private func drawLabel(_ label: FeatureLabel, anchor: CGPoint, offset: CGFloat, nameFont: NSFont, refFont: NSFont, color: NSColor, extraPadding: CGFloat, opacity: CGFloat) {
+        guard !label.text.isEmpty else { return }
+        if label.isRef {
+            drawRefShield(label.text, anchor: anchor, offset: offset, font: refFont, color: color, extraPadding: extraPadding, opacity: opacity)
+        } else {
+            drawNameLabel(label.text, anchor: anchor, offset: offset, font: nameFont, color: color, extraPadding: extraPadding)
         }
     }
 
@@ -791,54 +1008,71 @@ final class MapCanvasView: NSView {
 
     // MARK: - Selection / hover handles
 
-    private func drawSelection(in context: NSGraphicsContext) {
-        let selected = session.selectedFeatures
-        guard !selected.isEmpty else { return }
-        for feature in selected {
-            let paint = VectorFeatureStyler.paint(for: feature, dark: darkAppearance)
-            switch feature.geometryType {
-            case .polygon:
-                let path = featurePath(feature, closed: true)
-                path.windingRule = .evenOdd
-                ThemeUI.selection.withAlphaComponent(0.35).setFill()
-                path.fill()
-                ThemeUI.accent.setStroke()
-                path.lineWidth = 2.0
-                path.stroke()
-            case .lineString:
-                let path = featurePath(feature, closed: false)
-                ThemeUI.accent.setStroke()
-                path.lineWidth = CGFloat(max(paint.strokeWidth + 3.0, 4.0))
-                path.lineJoinStyle = .round
-                path.stroke()
+    private func drawSelection(_ styled: [StyledFeature], opacity: CGFloat) {
+        let selectionFill = ThemeUI.selection.withAlphaComponent(0.35 * opacity)
+        let accent = ThemeUI.accent.withAlphaComponent(opacity)
+        let hoverFill = ThemeUI.selection.withAlphaComponent(0.18 * opacity)
+        let hoverPen = ThemeUI.accent.withAlphaComponent(0.95 * opacity)
+        // Selection overlay for selected features in the current plan.
+        for entry in styled where entry.feature.isSelected {
+            let feature = entry.feature
+            switch entry.paint.renderMode {
+            case .area:
+                for part in feature.parts where part.count >= 3 {
+                    let path = partPath(part, closed: true)
+                    path.windingRule = .evenOdd
+                    selectionFill.setFill()
+                    path.fill()
+                    accent.setStroke()
+                    path.lineWidth = 2.0
+                    path.lineCapStyle = .butt
+                    path.lineJoinStyle = .miter
+                    path.miterLimit = 10
+                    path.setLineDash(nil, count: 0, phase: 0)
+                    path.stroke()
+                }
+            case .line:
+                let width = CGFloat(max(entry.paint.strokeWidth + 3.0, 4.0))
+                for part in feature.parts where part.count >= 2 {
+                    strokePath(partPath(part, closed: false), color: accent, width: width, dash: nil, phase: 0)
+                }
             case .point:
-                guard let p = feature.points.first else { continue }
-                let c = screenPoint(for: p)
-                let r: CGFloat = 6.0
-                let circle = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
-                ThemeUI.selection.withAlphaComponent(0.35).setFill()
-                circle.fill()
-                ThemeUI.accent.setStroke()
-                circle.lineWidth = 2.0
-                circle.stroke()
+                for part in feature.parts {
+                    for point in part {
+                        let c = screenPoint(for: point)
+                        let r: CGFloat = 6.0
+                        let circle = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
+                        selectionFill.setFill()
+                        circle.fill()
+                        accent.setStroke()
+                        circle.lineWidth = 2.0
+                        circle.stroke()
+                    }
+                }
             }
         }
-        // Vertex handles for selected non-point features.
-        for feature in selected where feature.geometryType != .point {
-            for (partIndex, part) in feature.parts.enumerated() {
+        // Vertex handles for selected non-point features only.
+        for entry in styled where entry.feature.isSelected && entry.paint.renderMode != .point {
+            let feature = entry.feature
+            for (partIndex, part) in feature.parts.enumerated() where !part.isEmpty {
                 let count = (part.count > 2 && part.first == part.last) ? part.count - 1 : part.count
                 for index in 0..<count {
                     let p = screenPoint(for: part[index])
                     if !bounds.insetBy(dx: -10, dy: -10).contains(p) { continue }
                     let isHovered = hoverVertex?.feature === feature && hoverVertex?.part == partIndex && hoverVertex?.index == index
-                    let r: CGFloat = isHovered ? 6.5 : 4.5
-                    let rect = NSRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)
-                    let circle = NSBezierPath(ovalIn: rect)
-                    let fill = isHovered ? ThemeUI.accent.withAlphaComponent(0.25) : ThemeUI.selection.withAlphaComponent(0.35)
-                    fill.setFill()
-                    circle.fill()
-                    ThemeUI.accent.setStroke()
-                    circle.lineWidth = isHovered ? 2.0 : 1.6
+                    let radius: CGFloat = isHovered ? 6.5 : 4.5
+                    let circle = NSBezierPath(ovalIn: NSRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2))
+                    if isHovered {
+                        hoverFill.setFill()
+                        circle.fill()
+                        hoverPen.setStroke()
+                        circle.lineWidth = 2.0
+                    } else {
+                        selectionFill.setFill()
+                        circle.fill()
+                        accent.setStroke()
+                        circle.lineWidth = 1.6
+                    }
                     circle.stroke()
                 }
             }

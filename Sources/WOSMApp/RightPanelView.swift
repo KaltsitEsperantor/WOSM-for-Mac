@@ -11,11 +11,17 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
     var onSessionSelectionChanged: (() -> Void)?
     var onStatus: ((String) -> Void)?
     var onOpenSettings: (() -> Void)?
-    var onOpenPresetBrowser: (() -> Void)?
+    /// Applies a preset to the selection (geometry filtering, field dialog and undo happen in the controller).
+    var onApplyPreset: ((TagPreset) -> Void)?
+    /// Pins a preset to the main toolbar.
+    var onPinPreset: ((TagPreset) -> Void)?
 
     private let session: EditorSession
     private let settings: AppSettings
-    private let catalog = TagPresetCatalog.shared
+    private let presets = PresetService.shared
+    private lazy var tagAutocomplete = TagAutocompleteService(presets: presets.presets)
+    private let keySuggestionPopup = TagSuggestionPopup()
+    private let valueSuggestionPopup = TagSuggestionPopup()
 
     // Cards
     private let layersCard = RightPanelView.makeCard()
@@ -318,7 +324,9 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         modifyPresetButton.controlSize = .small
         modifyPresetButton.font = NSFont.systemFont(ofSize: 11)
         modifyPresetButton.target = self
-        modifyPresetButton.action = #selector(openPresetBrowser(_:))
+        modifyPresetButton.action = #selector(modifyPresetClicked(_:))
+        modifyPresetButton.toolTip = L10n.t("Main.Presets.Modify")
+        modifyPresetButton.isEnabled = false
         let header = NSStackView(views: [title, featureCountLabel, NSView(), modifyPresetButton])
         header.orientation = .horizontal
         header.spacing = 6
@@ -367,7 +375,7 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         presetSummaryLabel.font = NSFont(name: "Menlo", size: 11) ?? NSFont.systemFont(ofSize: 11)
         presetSummaryLabel.lineBreakMode = .byTruncatingTail
         presetSummaryLabel.maximumNumberOfLines = 2
-        applyPresetButton.title = "Apply preset..."
+        applyPresetButton.title = L10n.t("Main.Presets.Apply") == "Main.Presets.Apply" ? "Apply preset..." : L10n.t("Main.Presets.Apply")
         applyPresetButton.bezelStyle = .rounded
         applyPresetButton.controlSize = .small
         applyPresetButton.font = NSFont.systemFont(ofSize: 11)
@@ -375,9 +383,12 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         applyPresetButton.action = #selector(applySelectedPreset(_:))
         applyPresetButton.isEnabled = false
         pinPresetButton.title = L10n.t("Main.Presets.PinToToolbar") == "Main.Presets.PinToToolbar" ? "Pin to toolbar" : L10n.t("Main.Presets.PinToToolbar")
+        pinPresetButton.toolTip = L10n.t("Main.Presets.PinToToolbarTooltip")
         pinPresetButton.bezelStyle = .rounded
         pinPresetButton.controlSize = .small
         pinPresetButton.font = NSFont.systemFont(ofSize: 11)
+        pinPresetButton.target = self
+        pinPresetButton.action = #selector(pinSelectedPreset(_:))
         pinPresetButton.isEnabled = false
         let presetButtons = NSStackView(views: [NSView(), applyPresetButton, pinPresetButton])
         presetButtons.orientation = .horizontal
@@ -626,19 +637,32 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
     }
 
+    /// The preset currently highlighted in the presets expander combo box.
+    var selectedPreset: TagPreset? {
+        let index = presetPopup.indexOfSelectedItem
+        guard index >= 0, presetMatches.indices.contains(index) else { return nil }
+        return presetMatches[index]
+    }
+
     private func reloadPresets() {
         let selectedCount = session.selectedFeatures.count
         presetHeaderButton.isHidden = selectedCount == 0
         presetContent.isHidden = !(selectedCount > 0 && isPresetExpanded)
-        guard selectedCount > 0 else { return }
-        catalog.loadIfNeeded()
-        let query = presetSearchField.stringValue
-        presetMatches = catalog.search(query, limit: 60)
-        let previousId = (presetPopup.selectedItem?.representedObject as? String)
+        guard selectedCount > 0 else {
+            presetMatches = []
+            applyPresetButton.isEnabled = false
+            pinPresetButton.isEnabled = false
+            updateFeaturePresetButton()
+            return
+        }
+        // A single distinct selection geometry filters the list, like the original RefreshPresetList.
+        let geometries = Set(session.selectedFeatures.map { $0.geometryType })
+        let geometryFilter: MapGeometryType? = geometries.count == 1 ? geometries.first : nil
+        let previousId = selectedPreset?.id
+        presetMatches = TagPresetCatalog.search(presets.presets, query: presetSearchField.stringValue, geometry: geometryFilter)
         presetPopup.removeAllItems()
         for preset in presetMatches {
-            presetPopup.addItem(withTitle: "\(preset.displayName)  —  \(catalog.groupPath(for: preset))")
-            presetPopup.lastItem?.representedObject = preset.id
+            presetPopup.addItem(withTitle: preset.displayName)
         }
         if presetMatches.isEmpty {
             presetPopup.addItem(withTitle: L10n.t("Main.Presets.NoMatches") == "Main.Presets.NoMatches" ? "No matching presets" : L10n.t("Main.Presets.NoMatches"))
@@ -646,6 +670,7 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
             presetSummaryLabel.stringValue = ""
             applyPresetButton.isEnabled = false
             pinPresetButton.isEnabled = false
+            updateFeaturePresetButton()
         } else {
             presetPopup.isEnabled = true
             if let previousId = previousId, let index = presetMatches.firstIndex(where: { $0.id == previousId }) {
@@ -658,13 +683,38 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private func updatePresetSummary() {
-        let index = presetPopup.indexOfSelectedItem
-        guard index >= 0, index < presetMatches.count else { return }
-        let preset = presetMatches[index]
-        let tags = preset.tags.keys.sorted().map { "\($0)=\(preset.tags[$0] ?? "")" }.joined(separator: "  ")
+        guard let preset = selectedPreset else {
+            presetSummaryLabel.stringValue = ""
+            applyPresetButton.isEnabled = false
+            pinPresetButton.isEnabled = false
+            updateFeaturePresetButton()
+            return
+        }
+        let tags = preset.tags.map { "\($0.key)=\($0.value)" }.joined(separator: "  ")
         presetSummaryLabel.stringValue = tags.isEmpty ? (L10n.t("Main.Presets.NoFixedTags") == "Main.Presets.NoFixedTags" ? "(No fixed tags)" : L10n.t("Main.Presets.NoFixedTags")) : tags
         applyPresetButton.isEnabled = true
-        pinPresetButton.isEnabled = false
+        pinPresetButton.isEnabled = true
+        updateFeaturePresetButton()
+    }
+
+    /// Enables the header "Modify preset..." button only when the selected preset supports at least one selected feature's geometry.
+    private func updateFeaturePresetButton() {
+        guard let preset = selectedPreset else {
+            modifyPresetButton.isEnabled = false
+            return
+        }
+        modifyPresetButton.isEnabled = session.selectedFeatures.contains { TagPresetCatalog.supportsGeometry(preset, $0.geometryType) }
+    }
+
+    /// Expands the Tag presets expander and focuses (select-all) its search field (Presets ▸ Open presets panel).
+    func showPresetPanel() {
+        isPresetExpanded = true
+        configureExpanderHeader(presetHeaderButton, title: L10n.t("Main.Presets.Title") == "Main.Presets.Title" ? "Tag presets" : L10n.t("Main.Presets.Title"), expanded: true)
+        reloadPresets()
+        if let window = presetSearchField.window {
+            window.makeFirstResponder(presetSearchField)
+            presetSearchField.selectText(nil)
+        }
     }
 
     private func reloadHistory() {
@@ -793,7 +843,7 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func controlTextDidEndEditing(_ obj: Notification) {
         guard let field = obj.object as? NSTextField else { return }
         if field === keyField || field === valueField {
-            field.stringValue = field.stringValue // commit
+            closeSuggestionPopups()
             return
         }
         if field.identifier?.rawValue == "tagKey" || field.identifier?.rawValue == "tagValue" {
@@ -802,6 +852,91 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
         if field === presetSearchField {
             reloadPresets()
+        }
+    }
+
+    // MARK: - Tag autocomplete (AutoCompleteTextBox behaviour)
+
+    private func documentFeatures() -> [MapFeature] {
+        var features: [MapFeature] = []
+        for layer in session.document.dataLayers { features.append(contentsOf: layer.features) }
+        return features
+    }
+
+    private func closeSuggestionPopups() {
+        keySuggestionPopup.close()
+        valueSuggestionPopup.close()
+    }
+
+    private var keySuggestions: [String] {
+        tagAutocomplete.suggestKeys(prefix: keyField.stringValue, documentFeatures: documentFeatures())
+    }
+
+    private var valueSuggestions: [String] {
+        tagAutocomplete.suggestValues(key: keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), prefix: valueField.stringValue, documentFeatures: documentFeatures())
+    }
+
+    private func updateKeySuggestions() {
+        let suggestions = keySuggestions
+        valueSuggestionPopup.close()
+        if suggestions.isEmpty || (suggestions.count == 1 && suggestions[0] == keyField.stringValue) {
+            keySuggestionPopup.close()
+        } else {
+            keySuggestionPopup.show(suggestions: suggestions, below: keyField)
+        }
+    }
+
+    private func updateValueSuggestions() {
+        let suggestions = valueSuggestions
+        keySuggestionPopup.close()
+        if suggestions.isEmpty || (suggestions.count == 1 && suggestions[0] == valueField.stringValue) {
+            valueSuggestionPopup.close()
+        } else {
+            valueSuggestionPopup.show(suggestions: suggestions, below: valueField)
+        }
+    }
+
+    /// Key handling for the add-tag row with suggestion popup: arrows move the highlight (wrapping),
+    /// Enter/Tab accept it or fall through to the field's default action, Escape closes the popup.
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard let field = control as? NSTextField, field === keyField || field === valueField else { return false }
+        let popup = field === keyField ? keySuggestionPopup : valueSuggestionPopup
+        let otherPopup = field === keyField ? valueSuggestionPopup : keySuggestionPopup
+        switch commandSelector {
+        case #selector(NSResponder.moveDown(_:)):
+            if popup.isVisible { return popup.moveHighlight(by: 1) }
+            let suggestions = field === keyField ? keySuggestions : valueSuggestions
+            if suggestions.isEmpty || (suggestions.count == 1 && suggestions[0] == field.stringValue) { return false }
+            otherPopup.close()
+            popup.show(suggestions: suggestions, below: field)
+            return true
+        case #selector(NSResponder.moveUp(_:)):
+            if popup.isVisible { return popup.moveHighlight(by: -1) }
+            return false
+        case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertTab(_:)):
+            if popup.isVisible {
+                if popup.highlightedIndex >= 0 {
+                    _ = popup.acceptHighlighted()
+                    return true
+                }
+                popup.close()
+                return false
+            }
+            if field === keyField {
+                valueField.window?.makeFirstResponder(valueField)
+                valueField.selectText(nil)
+                return true
+            }
+            applyTag(nil)
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            if popup.isVisible {
+                popup.close()
+                return true
+            }
+            return false
+        default:
+            return false
         }
     }
 
@@ -824,11 +959,16 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     @objc private func applyTag(_ sender: Any?) {
+        closeSuggestionPopups()
         guard let feature = singleSelectedFeature else { return }
         let key = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let value = valueField.stringValue
+        let value = valueField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
-            onStatus?("Enter a tag key")
+            keyField.window?.makeFirstResponder(keyField)
+            return
+        }
+        guard !value.isEmpty else {
+            valueField.window?.makeFirstResponder(valueField)
             return
         }
         var attributes = feature.attributes
@@ -836,13 +976,10 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         session.setAttributes(attributes, for: feature)
         keyField.stringValue = ""
         valueField.stringValue = ""
+        keyField.window?.makeFirstResponder(keyField)
     }
 
     // MARK: - Features / presets / history actions
-
-    @objc private func openPresetBrowser(_ sender: Any?) {
-        onOpenPresetBrowser?()
-    }
 
     @objc private func searchChanged(_ sender: Any?) {
         reloadFeatures()
@@ -859,6 +996,10 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
             reloadFeatures()
         } else if field === presetSearchField {
             reloadPresets()
+        } else if field === keyField {
+            updateKeySuggestions()
+        } else if field === valueField {
+            updateValueSuggestions()
         }
     }
 
@@ -894,16 +1035,19 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     @objc private func applySelectedPreset(_ sender: Any?) {
-        let index = presetPopup.indexOfSelectedItem
-        guard index >= 0, index < presetMatches.count else { return }
-        let preset = presetMatches[index]
-        let features = session.selectedFeatures
-        guard !features.isEmpty else { return }
-        for feature in features {
-            let merged = TagPresetCatalog.apply(preset, to: feature.attributes)
-            session.setAttributes(merged, for: feature)
-        }
-        onStatus?("Applied '\(preset.displayName)' to \(features.count) feature(s)")
+        guard let preset = selectedPreset else { return }
+        onApplyPreset?(preset)
+    }
+
+    @objc private func pinSelectedPreset(_ sender: Any?) {
+        guard let preset = selectedPreset else { return }
+        onPinPreset?(preset)
+    }
+
+    /// Header "Modify preset..." button: opens the apply dialog for the selected preset.
+    @objc private func modifyPresetClicked(_ sender: Any?) {
+        guard let preset = selectedPreset else { return }
+        onApplyPreset?(preset)
     }
 
     @objc private func restoreHistory(_ sender: Any?) {

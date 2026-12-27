@@ -7,6 +7,12 @@ public protocol EditCommand {
     func undo(in document: MapDocument)
 }
 
+/// An edit command that can decline to run (for example when it would not change anything);
+/// declined commands create no undo entry.
+public protocol ConditionalEditCommand: EditCommand {
+    func canExecute(in document: MapDocument) -> Bool
+}
+
 /// Undo/redo history for `EditCommand`s. Cleared when a new document is loaded or after save.
 public final class EditCommandStack {
     private let limit = 200
@@ -49,6 +55,9 @@ public final class EditCommandStack {
 
     @discardableResult
     public func execute(_ command: EditCommand, in document: MapDocument) -> Bool {
+        if let conditional = command as? ConditionalEditCommand, !conditional.canExecute(in: document) {
+            return false
+        }
         command.execute(in: document)
         undoStack.append(command)
         if undoStack.count > limit { undoStack.removeFirst(undoStack.count - limit) }
@@ -201,6 +210,81 @@ public final class SetFeatureAttributesCommand: EditCommand {
 
     public func undo(in document: MapDocument) {
         feature.attributes = before
+        document.markContentChanged()
+    }
+}
+
+/// Applies the same tag patch (`key → value?`, `nil` removes the key) to several features as one undo step.
+/// Targets that would not change are skipped; when nothing changes the command declines to execute.
+public final class PatchFeaturesAttributesCommand: ConditionalEditCommand {
+    public let title = "Update feature tags"
+    private let features: [MapFeature]
+    private let patch: [String: String?]
+    private var previousStates: [(feature: MapFeature, tags: [String: String], layer: MapDataLayer)] = []
+    private var previousLayerDirty: [(layer: MapDataLayer, isDirty: Bool)] = []
+
+    public init(features: [MapFeature], patch: [String: String?]) {
+        var seen = Set<ObjectIdentifier>()
+        var unique: [MapFeature] = []
+        for feature in features where !seen.contains(ObjectIdentifier(feature)) {
+            seen.insert(ObjectIdentifier(feature))
+            unique.append(feature)
+        }
+        self.features = unique
+        var filtered: [String: String?] = [:]
+        for (key, value) in patch where !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            filtered[key] = value
+        }
+        self.patch = filtered
+    }
+
+    private func patched(_ attributes: [String: String]) -> [String: String] {
+        var result = attributes
+        for (key, value) in patch {
+            if let value = value {
+                result[key] = value
+            } else {
+                result.removeValue(forKey: key)
+            }
+        }
+        return result
+    }
+
+    public func canExecute(in document: MapDocument) -> Bool {
+        return features.contains { feature in
+            guard document.findDataLayer(of: feature) != nil else { return false }
+            return patched(feature.attributes) != feature.attributes
+        }
+    }
+
+    public func execute(in document: MapDocument) {
+        previousStates = []
+        previousLayerDirty = []
+        var capturedLayers = Set<ObjectIdentifier>()
+        for feature in features {
+            guard let layer = document.findDataLayer(of: feature) else { continue }
+            if !capturedLayers.contains(ObjectIdentifier(layer)) {
+                capturedLayers.insert(ObjectIdentifier(layer))
+                previousLayerDirty.append((layer, layer.isDirty))
+            }
+            let updated = patched(feature.attributes)
+            if updated == feature.attributes { continue }
+            previousStates.append((feature, feature.attributes, layer))
+            feature.attributes = updated
+            layer.isDirty = true
+        }
+        guard !previousStates.isEmpty else { return }
+        document.markContentChanged()
+    }
+
+    public func undo(in document: MapDocument) {
+        guard !previousStates.isEmpty else { return }
+        for state in previousStates {
+            state.feature.attributes = state.tags
+        }
+        for snapshot in previousLayerDirty {
+            snapshot.layer.isDirty = snapshot.isDirty
+        }
         document.markContentChanged()
     }
 }
@@ -453,6 +537,15 @@ public final class EditorSession {
         guard feature.attributes != attributes else { return }
         commandStack.execute(SetFeatureAttributesCommand(title: "Edit tags", feature: feature, before: feature.attributes, after: attributes), in: document)
         onChange?()
+    }
+
+    /// Applies one tag patch to several features as a single undo step; returns false when nothing changed.
+    @discardableResult
+    public func applyTagPatch(_ patch: [String: String?], to features: [MapFeature]) -> Bool {
+        let command = PatchFeaturesAttributesCommand(features: features, patch: patch)
+        let executed = commandStack.execute(command, in: document)
+        if executed { onChange?() }
+        return executed
     }
 
     // MARK: Transform plans (preview + single undoable step)

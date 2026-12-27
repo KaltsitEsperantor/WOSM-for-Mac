@@ -178,4 +178,14 @@ public final class PresetToolbarButton: Codable {
         label = try container.decodeIfPresent(String.self, forKey: .label) ?? ""
         icon = try container.decodeIfPresent(String.self, forKey: .icon)
     }
+
+    /// Writes every key, emitting JSON `null` for unset nullable fields (matching the original settings shape).
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        if let presetId = presetId { try container.encode(presetId, forKey: .presetId) } else { try container.encodeNil(forKey: .presetId) }
+        if let groupKey = groupKey { try container.encode(groupKey, forKey: .groupKey) } else { try container.encodeNil(forKey: .groupKey) }
+        try container.encode(label, forKey: .label)
+        if let icon = icon { try container.encode(icon, forKey: .icon) } else { try container.encodeNil(forKey: .icon) }
+    }
 }

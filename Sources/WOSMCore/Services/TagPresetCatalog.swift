@@ -1,259 +1,202 @@
 import Foundation
 
-/// JOSM tagging preset catalog loaded from the bundled `defaultpresets.xml`.
-public final class TagPresetCatalog {
-    public static let shared = TagPresetCatalog()
+/// Built-in tagging presets and preset search, mirroring `TagPresetCatalog` in the original application.
+public enum TagPresetCatalog {
+    private static let accessChoices: [TagPresetChoice] = choices(
+        ("yes", "Allowed"), ("no", "Prohibited"), ("private", "Private"), ("permissive", "Permissive"))
+    private static let surfaceChoices: [TagPresetChoice] = choices(
+        ("asphalt", "Asphalt"), ("concrete", "Concrete"), ("paved", "Paved"),
+        ("gravel", "Gravel"), ("dirt", "Dirt"), ("ground", "Ground"))
 
-    public private(set) var groups: [TagPresetGroup] = []
-    public private(set) var allPresets: [TagPreset] = []
-    public private(set) var isLoaded = false
-    private var loadError: Error?
+    /// The 20 built-in presets (category, geometry, fixed tags, fields and search terms follow the original catalog).
+    public static let all: [TagPreset] = [
+        preset("road.residential", "Residential Road", .road, .line,
+               tags(("highway", "residential")), [
+                   name(),
+                   field("maxspeed", "Speed limit", .number),
+                   field("lanes", "Lanes", .number),
+                   field("ref", "Reference", .text),
+                   checkbox("bridge", "Bridge"),
+                   checkbox("tunnel", "Tunnel"),
+                   checkbox("ford", "Ford"),
+                   checkbox("embankment", "Embankment"),
+                   checkbox("cutting", "Cutting"),
+                   choice("layer", "Layer", choices(("5", "5"), ("4", "4"), ("3", "3"), ("2", "2"), ("1", "1"), ("-1", "-1"), ("-2", "-2"), ("-3", "-3"), ("-4", "-4"), ("-5", "-5"))),
+                   choice("surface", "Surface", surfaceChoices),
+               ], "street", "highway"),
+        preset("road.service", "Service Road", .road, .line,
+               tags(("highway", "service")), [name(), choice("access", "Access", accessChoices), choice("surface", "Surface", surfaceChoices)],
+               "driveway", "alley"),
+        preset("path.footway", "Footway", .path, .line,
+               tags(("highway", "footway")), [name(), choice("surface", "Surface", surfaceChoices), choice("access", "Access", accessChoices)],
+               "walking", "sidewalk"),
+        preset("path.cycleway", "Cycleway", .path, .line,
+               tags(("highway", "cycleway")), [name(), choice("surface", "Surface", surfaceChoices), choice("foot", "Pedestrian access", accessChoices)],
+               "bicycle", "bike"),
+        preset("building.generic", "Building", .building, .area,
+               tags(("building", "yes")), [name(), field("building:levels", "Levels", .number), field("height", "Height", .number)],
+               "structure"),
+        preset("building.house", "House", .building, .area,
+               tags(("building", "house")), [name(), field("building:levels", "Levels", .number), field("addr:housenumber", "House number", .text)],
+               "home", "residential"),
+        preset("address", "Address", .address, [.point, .area],
+               [:], [required("addr:housenumber", "House number"), required("addr:street", "Street"), field("addr:city", "City", .text), field("addr:postcode", "Postcode", .text)],
+               "postal", "house number"),
+        preset("place.locality", "Locality", .place, [.point, .area],
+               tags(("place", "locality")), [required("name", "Name"), field("population", "Population", .number)],
+               "named place"),
+        preset("place.village", "Village", .place, [.point, .area],
+               tags(("place", "village")), [required("name", "Name"), field("population", "Population", .number)],
+               "settlement"),
+        preset("amenity.restaurant", "Restaurant", .amenity, [.point, .area],
+               tags(("amenity", "restaurant")), [name(), field("cuisine", "Cuisine", .text), checkbox("takeaway", "Takeaway")],
+               "food", "dining"),
+        preset("amenity.school", "School", .amenity, [.point, .area],
+               tags(("amenity", "school")), [name(), field("operator", "Operator", .text), field("website", "Website", .text)],
+               "education"),
+        preset("amenity.parking", "Parking", .amenity, [.point, .area],
+               tags(("amenity", "parking")), [name(), choice("access", "Access", accessChoices), field("capacity", "Capacity", .number)],
+               "car park"),
+        preset("shop.supermarket", "Supermarket", .shop, [.point, .area],
+               tags(("shop", "supermarket")), [name(), field("brand", "Brand", .text), field("opening_hours", "Opening hours", .text)],
+               "grocery", "store"),
+        preset("shop.convenience", "Convenience Store", .shop, [.point, .area],
+               tags(("shop", "convenience")), [name(), field("brand", "Brand", .text), field("opening_hours", "Opening hours", .text)],
+               "grocery", "minimart"),
+        preset("landuse.residential", "Residential Land Use", .landUse, .area,
+               tags(("landuse", "residential")), [name()], "housing", "neighbourhood"),
+        preset("landuse.forest", "Managed Forest", .landUse, .area,
+               tags(("landuse", "forest")), [name(), field("leaf_type", "Leaf type", .text)],
+               "forestry", "woodland"),
+        preset("natural.wood", "Natural Wood", .natural, [.point, .area],
+               tags(("natural", "wood")), [name(), field("leaf_type", "Leaf type", .text)],
+               "forest", "trees"),
+        preset("natural.water", "Water Body", .natural, .area,
+               tags(("natural", "water")), [name(), field("water", "Water type", .text)],
+               "lake", "pond", "reservoir"),
+        preset("public_transport.platform", "Public Transport Platform", .publicTransport, [.point, .line, .area],
+               tags(("public_transport", "platform")), [name(), field("ref", "Reference", .text), checkbox("shelter", "Shelter")],
+               "bus stop", "railway", "transit"),
+        preset("public_transport.stop_position", "Stop Position", .publicTransport, .point,
+               tags(("public_transport", "stop_position")), [name(), field("ref", "Reference", .text)],
+               "bus", "tram", "train", "transit"),
+    ]
 
-    private init() {}
-
-    /// Loads the bundled catalog on first use (main thread recommended; parsing is cached).
-    public func loadIfNeeded() {
-        if isLoaded { return }
-        isLoaded = true
-        guard let url = AppInfo.resourceDirectory("Assets")?.appendingPathComponent("defaultpresets.xml"),
-              let data = try? Data(contentsOf: url) else {
-            return
-        }
-        do {
-            let parsed = try TagPresetXmlParser.parse(data: data)
-            groups = parsed.groups
-            allPresets = parsed.presets
-        } catch {
-            loadError = error
-            Logger.error("Failed to load default presets", error)
-        }
+    /// Searches presets: every whitespace-separated term must match (case-insensitive substring of the ID,
+    /// name, category, search terms, fixed tags or field keys/labels). Results are ordered by category then name.
+    public static func search(_ query: String?, geometry: MapGeometryType? = nil) -> [TagPreset] {
+        return search(all, query: query, geometry: geometry)
     }
 
-    /// Case-insensitive search over preset name, localized name, search terms and fixed tags.
-    public func search(_ query: String, limit: Int = 200) -> [TagPreset] {
-        loadIfNeeded()
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if text.isEmpty { return Array(allPresets.prefix(limit)) }
-        var scored: [(preset: TagPreset, score: Int)] = []
-        for preset in allPresets {
-            var score = 0
-            let name = preset.name.lowercased()
-            if name == text { score = 100 } else if name.hasPrefix(text) { score = 80 } else if name.contains(text) { score = 60 }
-            if score == 0 {
-                let localized = preset.displayName.lowercased()
-                if localized.contains(text) { score = 55 }
-            }
-            if score == 0 {
-                for term in preset.searchTerms where term.lowercased().contains(text) { score = 40; break }
-            }
-            if score == 0 {
-                for (key, value) in preset.tags where key.lowercased().contains(text) || value.lowercased().contains(text) { score = 30; break }
-            }
-            if score > 0 { scored.append((preset, score)) }
+    /// Searches a custom preset list with the same semantics as `search(_:geometry:)`.
+    public static func search(_ source: [TagPreset], query: String?, geometry: MapGeometryType? = nil) -> [TagPreset] {
+        let trimmedQuery = (query ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let terms: [String] = trimmedQuery.isEmpty
+            ? []
+            : trimmedQuery.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var indexed: [(offset: Int, preset: TagPreset)] = []
+        for (offset, preset) in source.enumerated() {
+            if let geometry = geometry, !supportsGeometry(preset, geometry) { continue }
+            if terms.allSatisfy({ matches(preset, $0) }) { indexed.append((offset, preset)) }
         }
-        scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.preset.name < $1.preset.name }
-        return scored.prefix(limit).map { $0.preset }
+        indexed.sort { left, right in
+            if left.preset.category.rawValue != right.preset.category.rawValue {
+                return left.preset.category.rawValue < right.preset.category.rawValue
+            }
+            let leftName = left.preset.name.lowercased()
+            let rightName = right.preset.name.lowercased()
+            if leftName != rightName { return leftName < rightName }
+            return left.offset < right.offset
+        }
+        return indexed.map { $0.preset }
     }
 
-    /// Group path for a preset (used in the browser list), e.g. "Roads / Highway".
-    public func groupPath(for preset: TagPreset) -> String {
-        loadIfNeeded()
-        var path: [String] = []
-        var visited = Set<ObjectIdentifier>()
-        func find(in group: TagPresetGroup) -> Bool {
-            if visited.contains(ObjectIdentifier(group)) { return false }
-            visited.insert(ObjectIdentifier(group))
-            if group.items.contains(where: { $0.id == preset.id }) {
-                path.insert(group.displayName, at: 0)
-                return true
-            }
-            for child in group.groups where find(in: child) {
-                path.insert(group.displayName, at: 0)
-                return true
-            }
-            return false
+    /// True when the preset supports a feature with the given geometry type.
+    public static func supportsGeometry(_ preset: TagPreset, _ geometry: MapGeometryType) -> Bool {
+        let flag: TagPresetGeometry
+        switch geometry {
+        case .point: flag = .point
+        case .lineString: flag = .line
+        case .polygon: flag = .area
         }
-        for group in groups where find(in: group) { break }
-        if path.isEmpty, let group = groups.first(where: { $0.name == preset.categoryName() }) {
-            path.append(group.displayName)
-        }
-        return path.joined(separator: " / ")
+        return !preset.geometries.intersection(flag).isEmpty
     }
 
-    /// Returns the attributes obtained by applying `preset` to a feature's existing attributes:
-    /// fixed tags are set, empty-value keys are removed, and text fields keep existing values.
-    public static func apply(_ preset: TagPreset, to attributes: [String: String]) -> [String: String] {
-        var result = attributes
-        for (key, value) in preset.tags {
-            if value.isEmpty {
-                result.removeValue(forKey: key)
-            } else {
-                result[key] = value
-            }
-        }
+    private static func matches(_ preset: TagPreset, _ term: String) -> Bool {
+        let needle = term.lowercased()
+        func contains(_ value: String) -> Bool { value.lowercased().contains(needle) }
+        if contains(preset.id) || contains(preset.name) || contains(preset.category.name) { return true }
+        for value in preset.searchTerms where contains(value) { return true }
+        for (key, value) in preset.tags where contains(key) || contains(value) || contains("\(key)=\(value)") { return true }
+        for field in preset.fields where contains(field.key) || contains(field.label) { return true }
+        return false
+    }
+
+    // MARK: Catalog builders
+
+    private static func preset(
+        _ id: String,
+        _ name: String,
+        _ category: TagPresetCategory,
+        _ geometries: TagPresetGeometry,
+        _ tags: [String: String],
+        _ fields: [TagPresetField],
+        _ searchTerms: String...
+    ) -> TagPreset {
+        return TagPreset(id: id, name: name, category: category, geometries: geometries, tags: tags, fields: fields, searchTerms: searchTerms, icon: nil, nameContext: nil)
+    }
+
+    private static func tags(_ pairs: (String, String)...) -> [String: String] {
+        var result: [String: String] = [:]
+        for pair in pairs { result[pair.0] = pair.1 }
         return result
     }
-}
 
-private extension TagPreset {
-    func categoryName() -> String { "" }
-}
-
-/// Parses JOSM preset XML (groups, items, chunks/references, combo/text/check fields).
-public enum TagPresetXmlParser {
-    public struct Result {
-        public var groups: [TagPresetGroup]
-        public var presets: [TagPreset]
+    private static func name() -> TagPresetField {
+        return required("name", "Name")
     }
 
-    public static func parse(data: Data) throws -> Result {
-        let root = try XmlReader.parse(data)
-        var chunks: [String: XmlNode] = [:]
-        for chunk in root.children("chunk") {
-            if let id = chunk.attribute("id") { chunks[id] = chunk }
-        }
-        var allPresets: [TagPreset] = []
-        var nextId = 0
-        func makeId(_ name: String) -> String {
-            nextId += 1
-            return "preset-\(nextId)-\(name.lowercased().replacingOccurrences(of: " ", with: "-"))"
-        }
+    private static func required(_ key: String, _ label: String) -> TagPresetField {
+        return field(key, label, .text, .recommended)
+    }
 
-        func parseGeometry(_ type: String?) -> TagPresetGeometry {
-            guard let type = type?.lowercased(), !type.isEmpty else { return .any }
-            var geometry = TagPresetGeometry.none
-            for token in type.split(separator: ",") {
-                switch token.trimmingCharacters(in: .whitespaces) {
-                case "node": geometry.insert(.point)
-                case "way": geometry.insert(.line)
-                case "closedway", "area": geometry.insert(.area)
-                case "relation", "multipolygon": break
-                default: break
-                }
-            }
-            return geometry.isEmpty ? .any : geometry
-        }
+    private static func field(
+        _ key: String,
+        _ label: String,
+        _ kind: TagPresetFieldKind,
+        _ importance: TagPresetFieldImportance = .optional
+    ) -> TagPresetField {
+        return TagPresetField(key: key, label: label, kind: kind, importance: importance)
+    }
 
-        func parseItem(_ node: XmlNode) -> TagPreset {
-            let name = node.attribute("name") ?? "Unnamed"
-            let icon = node.attribute("icon").map { ($0 as NSString).lastPathComponent.replacingOccurrences(of: ".svg", with: "") }
-            var tags: [String: String] = [:]
-            var fields: [TagPresetField] = []
-            var searchTerms: [String] = []
-            var context: String?
-            var depth = 0
-            var guardCount = 0
+    private static func choice(_ key: String, _ label: String, _ choices: [TagPresetChoice]) -> TagPresetField {
+        return TagPresetField(key: key, label: label, kind: .choice, importance: .optional, choices: choices)
+    }
 
-            func readChildren(_ parent: XmlNode, optional: Bool) {
-                for child in parent.children {
-                    guardCount += 1
-                    if guardCount > 20_000 { return }
-                    switch child.localName {
-                    case "key":
-                        guard let key = child.attribute("key"), !key.isEmpty else { continue }
-                        let value = child.attribute("value") ?? ""
-                        if !value.isEmpty || optional == false {
-                            if value.isEmpty {
-                                fields.append(TagPresetField(key: key, label: child.attribute("text") ?? key, kind: .text, importance: optional ? .optional : .recommended))
-                            } else {
-                                tags[key] = value
-                            }
-                        }
-                    case "text", "textarea", "number", "url", "email", "identifier":
-                        guard let key = child.attribute("key") else { continue }
-                        let kind: TagPresetFieldKind = child.localName == "number" ? .number : .text
-                        fields.append(TagPresetField(key: key, label: child.attribute("text") ?? key, kind: kind, importance: optional ? .optional : .recommended))
-                    case "check":
-                        guard let key = child.attribute("key") else { continue }
-                        fields.append(TagPresetField(key: key, label: child.attribute("text") ?? key, kind: .checkbox, importance: optional ? .optional : .recommended))
-                    case "combo", "multiselect":
-                        guard let key = child.attribute("key") else { continue }
-                        let raw = child.attribute("values") ?? ""
-                        var choices: [TagPresetChoice] = []
-                        for value in raw.split(separator: ",") {
-                            let trimmed = value.trimmingCharacters(in: .whitespaces)
-                            if !trimmed.isEmpty { choices.append(TagPresetChoice(value: trimmed, label: trimmed)) }
-                        }
-                        for entry in child.children("list_entry") {
-                            if let value = entry.attribute("value"), let label = entry.attribute("short_description") ?? entry.attribute("display_values") ?? entry.attribute("value") {
-                                choices.append(TagPresetChoice(value: value, label: label))
-                            }
-                        }
-                        fields.append(TagPresetField(key: key, label: child.attribute("text") ?? key, kind: .choice, importance: optional ? .optional : .recommended, choices: choices.isEmpty ? nil : choices))
-                    case "optional":
-                        readChildren(child, optional: true)
-                    case "preset":
-                        // Nested convenience presets are flattened as their own presets.
-                        break
-                    case "reference":
-                        if let ref = child.attribute("ref"), let chunk = chunks[ref], depth < 4 {
-                            depth += 1
-                            readChildren(chunk, optional: optional)
-                            depth -= 1
-                        }
-                    case "label":
-                        if let text = child.attribute("text"), !text.isEmpty { searchTerms.append(text) }
-                    case "preset_name_label":
-                        if child.attribute("text") != nil { context = "name" }
-                    default:
-                        break
-                    }
-                }
-            }
-            readChildren(node, optional: false)
-            var category = TagPresetCategory.custom
-            let lowerName = name.lowercased()
-            if ["motorway", "trunk", "primary", "secondary", "tertiary", "residential", "road", "ring road"].contains(where: { lowerName.contains($0) }) { category = .road }
-            else if lowerName.contains("path") || lowerName.contains("footway") || lowerName.contains("cycleway") { category = .path }
-            else if lowerName.contains("building") { category = .building }
-            else if lowerName.contains("address") { category = .address }
-            let preset = TagPreset(
-                id: makeId(name),
-                name: name,
-                category: category,
-                geometries: parseGeometry(node.attribute("type")),
-                tags: tags,
-                fields: fields,
-                searchTerms: searchTerms,
-                icon: icon,
-                nameContext: context)
-            allPresets.append(preset)
-            return preset
-        }
+    private static func checkbox(_ key: String, _ label: String) -> TagPresetField {
+        return field(key, label, .checkbox)
+    }
 
-        func parseGroup(_ node: XmlNode, parentPath: [String]) -> TagPresetGroup {
-            let name = node.attribute("name") ?? "Group"
-            let path = parentPath + [name]
-            var items: [TagPreset] = []
-            var subgroups: [TagPresetGroup] = []
-            for child in node.children {
-                switch child.localName {
-                case "item": items.append(parseItem(child))
-                case "group": subgroups.append(parseGroup(child, parentPath: path))
-                default: break
-                }
-            }
-            return TagPresetGroup(
-                key: path.joined(separator: "/").lowercased().replacingOccurrences(of: " ", with: "-"),
-                name: name,
-                icon: node.attribute("icon").map { ($0 as NSString).lastPathComponent },
-                groups: subgroups,
-                items: items,
-                nameContext: nil)
-        }
+    private static func choices(_ pairs: (String, String)...) -> [TagPresetChoice] {
+        return pairs.map { TagPresetChoice(value: $0.0, label: $0.1) }
+    }
+}
 
-        var groups: [TagPresetGroup] = []
-        for node in root.children {
-            switch node.localName {
-            case "group": groups.append(parseGroup(node, parentPath: []))
-            case "item": _ = parseItem(node)
-            default: break
-            }
+public extension TagPresetCategory {
+    /// Enum member name as used by preset search (`Category.ToString()` in the original).
+    var name: String {
+        switch self {
+        case .road: return "Road"
+        case .path: return "Path"
+        case .building: return "Building"
+        case .address: return "Address"
+        case .place: return "Place"
+        case .amenity: return "Amenity"
+        case .shop: return "Shop"
+        case .landUse: return "LandUse"
+        case .natural: return "Natural"
+        case .publicTransport: return "PublicTransport"
+        case .custom: return "Custom"
         }
-        if allPresets.isEmpty && !groups.isEmpty {
-            // Defensive: nothing parsed.
-            Logger.info("Default preset catalog is empty")
-        }
-        return Result(groups: groups, presets: allPresets)
     }
 }

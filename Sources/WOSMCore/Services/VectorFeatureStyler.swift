@@ -14,6 +14,27 @@ public enum VectorStyleKind: String {
          tourismPoint, place
 }
 
+/// Extra line decorations read from feature tags (bridge / tunnel / ford / embankment / cutting).
+public struct VectorFeatureModifier: OptionSet, Hashable {
+    public let rawValue: Int
+
+    public init(rawValue: Int) {
+        self.rawValue = rawValue
+    }
+
+    public static let bridge = VectorFeatureModifier(rawValue: 1)
+    public static let tunnel = VectorFeatureModifier(rawValue: 2)
+    public static let ford = VectorFeatureModifier(rawValue: 4)
+    public static let embankment = VectorFeatureModifier(rawValue: 8)
+    public static let cutting = VectorFeatureModifier(rawValue: 16)
+}
+
+public enum VectorFeatureRenderMode {
+    case area
+    case line
+    case point
+}
+
 public struct VectorStylePaint: Equatable {
     public var fill: RGBAColor?
     public var stroke: RGBAColor?
@@ -41,6 +62,8 @@ public struct VectorStylePaint: Equatable {
 /// Resolved drawing instructions for one feature under the active (light/dark) palette.
 public struct VectorFeaturePaint: Equatable {
     public var kind: VectorStyleKind
+    public var renderMode: VectorFeatureRenderMode
+    public var modifiers: VectorFeatureModifier
     public var fill: RGBAColor?
     public var fillOpacity: Double
     public var stroke: RGBAColor?
@@ -184,11 +207,38 @@ public enum VectorRenderPalette {
         }
     }
 
+    /// `#F08A24` token for the downloaded-area overlay (`Theme.DownloadedAreaBrush`).
+    public static let downloadedAreaColor = RGBAColor(hex: "#F08A24") ?? RGBAColor(red: 0.94, green: 0.54, blue: 0.14)
+
+    /// `Theme.Map.BuildingStrokeBrush` (tunnel underlay fallback).
+    public static func buildingStrokeColor(dark: Bool) -> RGBAColor {
+        return dark ? c("#B08A62") : c("#B5A99F")
+    }
+
+    /// `Theme.Map.WaterwayStrokeBrush` (ford overlay fallback).
+    public static func waterwayStrokeColor(dark: Bool) -> RGBAColor {
+        return dark ? c("#66C2FF") : c("#5BA7C8")
+    }
+
+    /// Render mode implied by a style kind (areas 10–50, lines 100–160, points 200–220).
+    public static func renderMode(for kind: VectorStyleKind) -> VectorFeatureRenderMode {
+        switch kind {
+        case .genericArea, .farmland, .forest, .park, .builtArea, .water, .building:
+            return .area
+        case .genericLine, .boundary, .waterway, .rail, .path, .trackRoad, .serviceRoad, .residentialRoad,
+             .livingStreetRoad, .unclassifiedRoad, .localRoad, .tertiaryRoad, .secondaryRoad, .primaryRoad,
+             .trunkRoad, .motorway:
+            return .line
+        default:
+            return .point
+        }
+    }
+
     /// Paint for a style kind under light or dark rendering. Areas/lines/points use the theme tables.
     public static func paint(for kind: VectorStyleKind, dark: Bool) -> VectorStylePaint {
         if let area = (dark ? areaDark : areaLight)[kind] {
             let outline = kind == .building || kind == .builtArea || kind == .genericArea
-            let width = outline ? max(area.width, 2.4) : area.width
+            let width = max(area.width, outline ? 2.4 : 1.3)
             return VectorStylePaint(fill: c(area.fill), stroke: c(area.stroke), strokeWidth: width, fillOpacity: outline ? 0.28 : 0.38, layerOrder: layerOrder(for: kind))
         }
         if let line = (dark ? lineDark : lineLight)[kind] {
@@ -204,32 +254,49 @@ public enum VectorRenderPalette {
 
 /// Classifies features into style kinds from their tags (order mirrors the original classifier).
 public enum VectorFeatureStyler {
+    /// Style kind following the original decision order:
+    /// point → area classifier (polygons) → highway → waterway → active railway → boundary → generic.
     public static func classify(_ feature: MapFeature) -> VectorStyleKind {
         let tags = feature.attributes
-        switch feature.geometryType {
-        case .point:
+        if feature.geometryType == .point {
             return classifyPoint(tags)
-        case .polygon:
-            if let area = classifyArea(tags) { return area }
-            if let highway = value(tags, "highway") {
-                if isYes(tags, "area") { return .builtArea }
-                return highwayKind(highway)
-            }
-            return .genericArea
-        case .lineString:
-            if isYes(tags, "area") { return .builtArea }
-            if let highway = value(tags, "highway") { return highwayKind(highway) }
-            if value(tags, "waterway") != nil { return .waterway }
-            if let railway = value(tags, "railway"), !["abandoned", "razed", "dismantled", "proposed", "construction"].contains(railway) { return .rail }
-            if value(tags, "boundary") != nil { return .boundary }
-            return .genericLine
         }
+        if feature.geometryType == .polygon, let area = classifyArea(tags) {
+            return area
+        }
+        if let highway = value(tags, "highway") {
+            if feature.geometryType == .polygon, isEnabled(tags, "area") {
+                return .builtArea
+            }
+            return highwayKind(highway)
+        }
+        if value(tags, "waterway") != nil { return .waterway }
+        if let railway = value(tags, "railway"), !["abandoned", "razed", "dismantled", "proposed", "construction"].contains(railway) {
+            return .rail
+        }
+        if value(tags, "boundary") != nil { return .boundary }
+        return feature.geometryType == .polygon ? .genericArea : .genericLine
+    }
+
+    /// Line decorations for non-point features (bridges, tunnels, fords, embankments, cuttings).
+    public static func modifiers(for feature: MapFeature) -> VectorFeatureModifier {
+        guard feature.geometryType != .point else { return [] }
+        let tags = feature.attributes
+        var modifiers: VectorFeatureModifier = []
+        if isEnabled(tags, "bridge") { modifiers.insert(.bridge) }
+        if isEnabled(tags, "tunnel") { modifiers.insert(.tunnel) }
+        if isEnabled(tags, "ford") { modifiers.insert(.ford) }
+        if isEnabled(tags, "embankment") || value(tags, "man_made") == "embankment" { modifiers.insert(.embankment) }
+        if isEnabled(tags, "cutting") || value(tags, "man_made") == "cutting" { modifiers.insert(.cutting) }
+        return modifiers
     }
 
     public static func paint(for feature: MapFeature, dark: Bool) -> VectorFeaturePaint {
         let kind = classify(feature)
         let paint = VectorRenderPalette.paint(for: kind, dark: dark)
-        return VectorFeaturePaint(kind: kind, fill: paint.fill, fillOpacity: paint.fillOpacity, stroke: paint.stroke, strokeWidth: paint.strokeWidth, casing: paint.casing, casingWidth: paint.casingWidth, dash: paint.dash, radius: paint.radius, layerOrder: paint.layerOrder)
+        let mode = VectorRenderPalette.renderMode(for: kind)
+        let modifiers: VectorFeatureModifier = (mode == .point || feature.geometryType == .point) ? [] : modifiers(for: feature)
+        return VectorFeaturePaint(kind: kind, renderMode: mode, modifiers: modifiers, fill: paint.fill, fillOpacity: paint.fillOpacity, stroke: paint.stroke, strokeWidth: paint.strokeWidth, casing: paint.casing, casingWidth: paint.casingWidth, dash: paint.dash, radius: paint.radius, layerOrder: paint.layerOrder)
     }
 
     private static func value(_ tags: [String: String], _ key: String) -> String? {
@@ -240,9 +307,14 @@ public enum VectorFeatureStyler {
         return nil
     }
 
+    /// True when the attribute is present, non-blank and not one of `no`, `false`, `0`.
+    private static func isEnabled(_ tags: [String: String], _ key: String) -> Bool {
+        guard let v = value(tags, key), !v.isEmpty else { return false }
+        return !["no", "false", "0"].contains(v)
+    }
+
     private static func isYes(_ tags: [String: String], _ key: String) -> Bool {
-        guard let v = value(tags, key) else { return false }
-        return !["no", "false", "0", ""].contains(v)
+        return isEnabled(tags, key)
     }
 
     private static func classifyArea(_ tags: [String: String]) -> VectorStyleKind? {
@@ -314,16 +386,22 @@ public enum VectorFeatureStyler {
         if let pt = value(tags, "public_transport"), ["station", "platform", "stop_position"].contains(pt) { return .transitPoint }
         if let railway = value(tags, "railway"), ["station", "halt", "tram_stop"].contains(railway) { return .transitPoint }
         if value(tags, "aeroway") != nil { return .transitPoint }
-        if let leisure = value(tags, "leisure") { return ["pitch", "sports_centre", "stadium", "track"].contains(leisure) ? .tourismPoint : .tourismPoint }
+        if value(tags, "aerialway") != nil { return .transitPoint }
+        if value(tags, "leisure") != nil { return .tourismPoint }
         if value(tags, "sport") != nil || value(tags, "golf") != nil || value(tags, "climbing") != nil { return .tourismPoint }
+        if value(tags, "playground") != nil || value(tags, "attraction") != nil { return .tourismPoint }
         if value(tags, "historic") != nil { return .tourismPoint }
         if let office = value(tags, "office") { return ["government", "administrative", "diplomatic", "embassy", "consulate"].contains(office) ? .bankPoint : .poi }
+        if value(tags, "craft") != nil { return .poi }
         if value(tags, "natural") != nil { return .tourismPoint }
+        if value(tags, "waterway") != nil { return .tourismPoint }
+        if value(tags, "power") != nil { return .poi }
+        if value(tags, "barrier") != nil { return .poi }
         if value(tags, "man_made") != nil { return .poi }
-        if let building = value(tags, "building") {
-            return building.isEmpty ? .poi : .poi
-        }
+        if value(tags, "building") != nil { return .poi }
         if value(tags, "military") != nil { return .safetyPoint }
+        if value(tags, "seamark") != nil || value(tags, "seamark:type") != nil { return .tourismPoint }
+        if value(tags, "public_transport") != nil || value(tags, "entrance") != nil || value(tags, "advertising") != nil || value(tags, "club") != nil { return .poi }
         return .genericPoint
     }
 }

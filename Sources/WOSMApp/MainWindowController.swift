@@ -17,6 +17,37 @@ final class ActiveHighlightButton: NSButton {
     }
 }
 
+/// Preset toolbar button: left click runs `onLeftClick`; right click runs `onRightClick` (context menu).
+final class PresetToolbarButtonView: NSButton {
+    var onLeftClick: (() -> Void)?
+    var onRightClick: ((NSEvent) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        if let handler = onLeftClick {
+            handler()
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let handler = onRightClick {
+            handler(event)
+        } else {
+            super.rightMouseDown(with: event)
+        }
+    }
+}
+
+/// Boxes a `TagPreset` for `NSMenuItem.representedObject`.
+private final class PresetMenuItemBox: NSObject {
+    let preset: TagPreset
+
+    init(_ preset: TagPreset) {
+        self.preset = preset
+    }
+}
+
 /// Draggable vertical splitter between the map area and the right panel.
 final class PanelSplitterView: NSView {
     weak var controller: MainWindowController?
@@ -58,7 +89,7 @@ final class PanelSplitterView: NSView {
 /// Main application window mirroring the original WPF layout:
 /// toolbar row (icon buttons + layer/mode status) / left tool rail (60px) / centre map area
 /// (zoom row + bordered viewport) / right panel (380px) / status bar + bottom-right toast overlay.
-final class MainWindowController: NSWindowController, NSWindowDelegate {
+final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
     var settings: AppSettings
     let session = EditorSession()
 
@@ -98,7 +129,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var settingsController: SettingsWindowController?
     private var helpController: HelpWindowController?
     private var validatorController: DataValidatorWindowController?
-    private var presetBrowserController: PresetBrowserWindowController?
+    private var presetApplyController: PresetApplyWindowController?
+    private var presetSetupController: PresetToolbarSetupWindowController?
+    private var presetToolbarSeparator: NSView!
+    private let presetToolbarPanel = NSStackView()
+    private let presetService = PresetService.shared
     private let accountStore = OsmAccountStore()
     private var accountsController: OsmAccountsController?
     private var uploadController: OsmUploadWindowController?
@@ -208,7 +243,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         panel.onStatus = { [weak self] message in self?.showStatus(message) }
         panel.onOpenSettings = { [weak self] in self?.openSettings(nil) }
-        panel.onOpenPresetBrowser = { [weak self] in self?.showPresetBrowser(nil) }
+        panel.onApplyPreset = { [weak self] preset in self?.applyPresetToSelection(preset) }
+        panel.onPinPreset = { [weak self] preset in self?.pinPreset(preset) }
 
         panelSplitter = PanelSplitterView()
         panelSplitter.controller = self
@@ -321,6 +357,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         stack.addArrangedSubview(toolbarSeparator())
         stack.addArrangedSubview(tool("download", L10n.t("Osm.Download.Title"), #selector(showDownloadDialog(_:))))
         stack.addArrangedSubview(tool("upload", L10n.t("Osm.Upload.Title"), #selector(uploadOsmData(_:))))
+
+        // Preset toolbar: separator + pinned preset/group buttons (hidden until something is pinned).
+        presetToolbarSeparator = toolbarSeparator()
+        presetToolbarSeparator.isHidden = true
+        stack.addArrangedSubview(presetToolbarSeparator)
+        presetToolbarPanel.orientation = .horizontal
+        presetToolbarPanel.alignment = .centerY
+        presetToolbarPanel.spacing = 0
+        presetToolbarPanel.isHidden = true
+        presetToolbarPanel.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(presetToolbarPanel)
+        rebuildPresetToolbar()
 
         activeLayerLabel = NSTextField.label("", size: 11, color: ThemeUI.mutedText)
         activeLayerLabel.lineBreakMode = .byTruncatingTail
@@ -485,6 +533,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let dataEntry = settings.imageLayers.first(where: { $0.kind == .data })
         canvas.dataLayerVisible = dataEntry?.isVisible ?? true
         canvas.dataLayerOpacity = dataEntry?.opacity ?? 1.0
+        canvas.showDownloadedArea = settings.showDownloadedArea
     }
 
     private func tileSignature(for layer: MapImageLayer) -> String {
@@ -1157,6 +1206,43 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         showDownloadDialog(nil)
     }
 
+    /// Developer/CI hook: sets the active layer's download bounds for the downloaded-area overlay.
+    func debugSetDownloadBounds(_ bounds: GeoBounds) {
+        session.document.downloadBounds = bounds
+        canvas.needsDisplay = true
+    }
+
+    /// Developer/CI hook: open the preset apply dialog for a geometry-compatible selection.
+    func debugOpenPresetApplySheet() {
+        guard let preset = presetService.findPreset("road.residential") ?? presetService.presets.first else { return }
+        if session.selectedFeatures.isEmpty,
+           let feature = session.activeLayer.features.first(where: { TagPresetCatalog.supportsGeometry(preset, $0.geometryType) }) {
+            session.selectOnly([feature])
+        }
+        applyPresetToSelection(preset)
+    }
+
+    /// Developer/CI hook: open the preset toolbar setup sheet.
+    func debugOpenPresetToolbarSetup() {
+        showPresetToolbarSetup(nil)
+    }
+
+    /// Developer/CI hook: pins presets/groups in memory (not persisted) and rebuilds the toolbar.
+    func debugPinPresetIds(_ ids: [String]) {
+        for id in ids {
+            if let preset = presetService.findPreset(id) {
+                if !settings.presetToolbarButtons.contains(where: { $0.presetId == id }) {
+                    settings.presetToolbarButtons.append(PresetToolbarButton(presetId: preset.id, label: preset.name, icon: preset.icon))
+                }
+            } else if let group = presetService.findGroup(id) {
+                if !settings.presetToolbarButtons.contains(where: { $0.groupKey == id }) {
+                    settings.presetToolbarButtons.append(PresetToolbarButton(groupKey: group.key, label: group.name, icon: group.icon))
+                }
+            }
+        }
+        rebuildPresetToolbar()
+    }
+
     /// Developer/CI hooks: open upload / accounts / revert sheets for snapshot verification.
     private func demoAccount() -> OsmAccount {
         var account = OsmAccount()
@@ -1400,6 +1486,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         syncDataLayerEntry()
         applyThemeToUI()
         panel.refreshAll()
+        rebuildPresetToolbar()
         canvas.clearTileCaches()
         updateWindowTitle()
         updateStatusSummary()
@@ -1463,12 +1550,237 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         window?.makeFirstResponder(canvas)
     }
 
-    @objc func showPresetBrowser(_ sender: Any?) {
-        if presetBrowserController == nil {
-            presetBrowserController = PresetBrowserWindowController(session: session)
+    // MARK: - Presets (panel, apply dialog, toolbar)
+
+    /// View ▸ Draw boundaries of downloaded data: toggles the orange hatch outside the download bounds.
+    @objc func toggleDownloadedArea(_ sender: Any?) {
+        let previous = settings.showDownloadedArea
+        let isEnabled = !previous
+        settings.showDownloadedArea = isEnabled
+        guard AppSettingsService.save(settings) else {
+            settings.showDownloadedArea = previous
+            return
         }
-        presetBrowserController?.showWindow(nil)
-        presetBrowserController?.window?.makeKeyAndOrderFront(nil)
+        canvas.showDownloadedArea = isEnabled
+        canvas.needsDisplay = true
+        (sender as? NSMenuItem)?.state = isEnabled ? .on : .off
+    }
+
+    /// Keeps checkable menu items in sync with the current settings (AppKit does not auto-toggle state).
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(toggleDownloadedArea(_:)) {
+            menuItem.state = settings.showDownloadedArea ? .on : .off
+        }
+        return true
+    }
+
+    /// Presets ▸ Open presets panel: shows the right panel, expands the preset expander and focuses its search box.
+    @objc func showPresetsPanel(_ sender: Any?) {
+        if !isRightPanelVisible { toggleRightPanel(nil) }
+        panel.showPresetPanel()
+    }
+
+    /// Presets ▸ Preset toolbar…: modal setup window editing a clone of the pinned button list.
+    @objc func showPresetToolbarSetup(_ sender: Any?) {
+        guard presetSetupController == nil, let window = window else { return }
+        let controller = PresetToolbarSetupWindowController(current: settings.presetToolbarButtons, presets: presetService)
+        guard let sheet = controller.window else { return }
+        presetSetupController = controller
+        window.beginSheet(sheet) { [weak self, weak controller] response in
+            guard let self = self else { return }
+            if response == .OK, let controller = controller, controller.changed {
+                self.settings.presetToolbarButtons = controller.result
+                AppSettingsService.save(self.settings)
+                self.rebuildPresetToolbar()
+            }
+            self.presetSetupController = nil
+        }
+    }
+
+    /// Filters the selection by the preset's supported geometries, opens the field dialog and applies the
+    /// resulting tag patch as one undo step.
+    func applyPresetToSelection(_ preset: TagPreset) {
+        let selected = session.selectedFeatures
+        if selected.isEmpty {
+            showOsmAlert(title: L10n.t("Main.Presets.MismatchTitle"), message: L10n.t("Main.Presets.SelectFeatureFirst"), style: .informational)
+            return
+        }
+        let targets = selected.filter { TagPresetCatalog.supportsGeometry(preset, $0.geometryType) }
+        if targets.isEmpty {
+            showPresetGeometryMismatch(preset)
+            return
+        }
+        guard presetApplyController == nil, let window = window else { return }
+        let dialog = PresetApplyWindowController(preset: preset, features: targets)
+        guard let sheet = dialog.window else { return }
+        presetApplyController = dialog
+        window.beginSheet(sheet) { [weak self, weak dialog] response in
+            guard let self = self else { return }
+            self.presetApplyController = nil
+            guard response == .OK, let dialog = dialog else { return }
+            let patch = TagPresetApplicationService.buildTagPatch(preset, dialog.fieldValues)
+            _ = self.session.applyTagPatch(patch, to: targets)
+            self.panel.refreshAll()
+            self.canvas.needsDisplay = true
+        }
+    }
+
+    private func showPresetGeometryMismatch(_ preset: TagPreset) {
+        let message = OSMMessageFormat.format(L10n.t("Main.Presets.MismatchMessage"), [
+            preset.displayName,
+            describeGeometries(preset.geometries),
+            describeSelectionGeometries(),
+        ])
+        showOsmAlert(title: L10n.t("Main.Presets.MismatchTitle"), message: message, style: .warning)
+    }
+
+    private func describeGeometries(_ geometries: TagPresetGeometry) -> String {
+        var labels: [String] = []
+        if geometries.contains(.point) { labels.append(L10n.t("Main.Presets.GeometryPoint")) }
+        if geometries.contains(.line) { labels.append(L10n.t("Main.Presets.GeometryLine")) }
+        if geometries.contains(.area) { labels.append(L10n.t("Main.Presets.GeometryArea")) }
+        return labels.isEmpty ? L10n.t("Main.Presets.GeometryNone") : labels.joined(separator: ", ")
+    }
+
+    private func describeSelectionGeometries() -> String {
+        let selected = session.selectedFeatures
+        let ordered: [(MapGeometryType, String)] = [
+            (.point, L10n.t("Main.Presets.GeometryPoint")),
+            (.lineString, L10n.t("Main.Presets.GeometryLine")),
+            (.polygon, L10n.t("Main.Presets.GeometryArea")),
+        ]
+        var groups: [String] = []
+        for (type, label) in ordered {
+            let count = selected.filter { $0.geometryType == type }.count
+            if count > 0 { groups.append("\(label) (\(count))") }
+        }
+        return groups.joined(separator: ", ")
+    }
+
+    /// Adds the preset to the toolbar (deduplicated by preset ID) and saves the settings immediately.
+    func pinPreset(_ preset: TagPreset) {
+        if settings.presetToolbarButtons.contains(where: { $0.presetId == preset.id }) {
+            rebuildPresetToolbar()
+            return
+        }
+        settings.presetToolbarButtons.append(PresetToolbarButton(presetId: preset.id, label: preset.name, icon: preset.icon))
+        AppSettingsService.save(settings)
+        rebuildPresetToolbar()
+    }
+
+    private func removePresetToolbarButton(id: String) {
+        let before = settings.presetToolbarButtons.count
+        settings.presetToolbarButtons.removeAll { $0.id == id }
+        if before == settings.presetToolbarButtons.count { return }
+        AppSettingsService.save(settings)
+        rebuildPresetToolbar()
+    }
+
+    /// Rebuilds the pinned preset toolbar from `settings.presetToolbarButtons`; stale entries are skipped.
+    private func rebuildPresetToolbar() {
+        guard presetToolbarPanel != nil, presetToolbarSeparator != nil else { return }
+        for view in presetToolbarPanel.arrangedSubviews {
+            presetToolbarPanel.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        let actions = PresetToolbarService.resolve(settings.presetToolbarButtons, presetService)
+        let hasActions = !actions.isEmpty
+        presetToolbarPanel.isHidden = !hasActions
+        presetToolbarSeparator.isHidden = !hasActions
+        guard hasActions else { return }
+        for action in actions {
+            presetToolbarPanel.addArrangedSubview(makePresetToolbarButton(action))
+        }
+    }
+
+    private func presetDisplayLabel(_ action: PresetToolbarAction) -> String {
+        return action.preset?.displayName ?? action.group?.displayName ?? action.label
+    }
+
+    private func makePresetToolbarButton(_ action: PresetToolbarAction) -> PresetToolbarButtonView {
+        let displayLabel = presetDisplayLabel(action)
+        let button = PresetToolbarButtonView()
+        button.isBordered = false
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.toolTip = action.kind == .group
+            ? OSMMessageFormat.format(L10n.t("PresetToolbar.GroupTooltip"), [displayLabel, String(action.groupPresets.count)])
+            : OSMMessageFormat.format(L10n.t("PresetToolbar.ItemTooltip"), [displayLabel])
+        button.setAccessibilityLabel(displayLabel)
+        var iconImage: NSImage?
+        if let kind = PresetIconCatalog.resolve(icon: action.icon, name: action.label) {
+            iconImage = LucideIcon.image(PresetIconCatalog.assetName(forKind: kind), size: 18)
+        }
+        if let iconImage = iconImage {
+            button.image = iconImage
+            button.imagePosition = .imageOnly
+            if #available(macOS 10.14, *) {
+                button.contentTintColor = ThemeUI.text
+            }
+        } else {
+            let shortLabel = String(displayLabel.prefix(3))
+            button.attributedTitle = NSAttributedString(
+                string: shortLabel,
+                attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: ThemeUI.text])
+            button.alignment = .center
+            button.imagePosition = .noImage
+        }
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 34),
+            button.heightAnchor.constraint(equalToConstant: 34),
+        ])
+        button.onLeftClick = { [weak self, weak button] in
+            guard let self = self else { return }
+            if action.kind == .single, let preset = action.preset {
+                self.applyPresetToSelection(preset)
+            } else if let button = button {
+                let menu = self.makePresetToolbarMenu(for: action)
+                menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 1), in: button)
+            }
+        }
+        button.onRightClick = { [weak self, weak button] event in
+            guard let self = self, let button = button else { return }
+            let menu = self.makePresetToolbarContextMenu(for: action)
+            NSMenu.popUpContextMenu(menu, with: event, for: button)
+        }
+        return button
+    }
+
+    /// Group menu: disabled header, separator, then one item per preset in the group (in flattened order).
+    private func makePresetToolbarMenu(for action: PresetToolbarAction) -> NSMenu {
+        let menu = NSMenu()
+        guard action.kind == .group else { return menu }
+        let header = NSMenuItem(title: presetDisplayLabel(action), action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(.separator())
+        for preset in action.groupPresets {
+            let item = NSMenuItem(title: preset.displayName, action: #selector(presetToolbarMenuItemChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = PresetMenuItemBox(preset)
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    /// Right-click menu: group → header + items; single → "Remove from toolbar".
+    private func makePresetToolbarContextMenu(for action: PresetToolbarAction) -> NSMenu {
+        if action.kind == .group { return makePresetToolbarMenu(for: action) }
+        let menu = NSMenu()
+        let remove = NSMenuItem(title: L10n.t("PresetToolbar.RemoveFromToolbar"), action: #selector(removePresetToolbarButtonAction(_:)), keyEquivalent: "")
+        remove.target = self
+        remove.representedObject = action.buttonId
+        menu.addItem(remove)
+        return menu
+    }
+
+    @objc private func presetToolbarMenuItemChosen(_ sender: NSMenuItem) {
+        guard let box = sender.representedObject as? PresetMenuItemBox else { return }
+        applyPresetToSelection(box.preset)
+    }
+
+    @objc private func removePresetToolbarButtonAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        removePresetToolbarButton(id: id)
     }
 
     @objc func showHelp(_ sender: Any?) {

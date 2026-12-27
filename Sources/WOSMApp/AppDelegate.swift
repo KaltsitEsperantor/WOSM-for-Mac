@@ -58,14 +58,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard parts.count == 4 else { return nil }
                 return GeoBounds(minLongitude: parts[0], minLatitude: parts[1], maxLongitude: parts[2], maxLatitude: parts[3])
             }
+            if let boundsText = env["WOSM_DOWNLOAD_BOUNDS"], let bounds = parseBounds(boundsText) {
+                // The file import completes asynchronously; apply the bounds once the document is loaded.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    self.mainWindowController.debugSetDownloadBounds(bounds)
+                }
+            }
             if let sheetKind = env["WOSM_SHEET_PREVIEW"] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
                     switch sheetKind {
                     case "upload": self.mainWindowController.debugOpenUploadSheet()
                     case "accounts": self.mainWindowController.debugOpenAccountsSheet()
                     case "revert": self.mainWindowController.debugOpenRevertSheet()
+                    case "presetApply": self.mainWindowController.debugOpenPresetApplySheet()
+                    case "presetToolbar": self.mainWindowController.debugOpenPresetToolbarSetup()
                     default: break
                     }
+                }
+            }
+            if let pinText = env["WOSM_PIN_PRESETS"], !pinText.isEmpty {
+                let ids = pinText.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self.mainWindowController.debugPinPresetIds(ids)
+                }
+            }
+            if env["WOSM_PRESET_PANEL"] == "1" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    self.mainWindowController.showPresetsPanel(nil)
                 }
             }
             if env["WOSM_DOWNLOAD_PREVIEW"] == "1" || env["WOSM_DOWNLOAD_AUTO"] == "1" {
@@ -272,13 +291,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         addMenu(L10n.t("Main.Menu.Presets") == "Main.Menu.Presets" ? "Presets" : L10n.t("Main.Menu.Presets")) { menu in
-            add(menu, "Preset Browser…", #selector(MainWindowController.showPresetBrowser(_:)), "b", [.command, .shift])
+            add(menu, L10n.t("Main.Presets.ShowPanel") == "Main.Presets.ShowPanel" ? "Open presets panel" : L10n.t("Main.Presets.ShowPanel"), #selector(MainWindowController.showPresetsPanel(_:)), "")
+            add(menu, L10n.t("Main.Menu.PresetToolbar") == "Main.Menu.PresetToolbar" ? "Preset toolbar…" : L10n.t("Main.Menu.PresetToolbar"), #selector(MainWindowController.showPresetToolbarSetup(_:)), "")
         }
 
         addMenu(L10n.t("Main.Menu.View")) { menu in
             add(menu, L10n.t("Main.Menu.ZoomIn") == "Main.Menu.ZoomIn" ? "Zoom In" : L10n.t("Main.Menu.ZoomIn"), #selector(MainWindowController.zoomIn(_:)), "+")
             add(menu, L10n.t("Main.Menu.ZoomOut") == "Main.Menu.ZoomOut" ? "Zoom Out" : L10n.t("Main.Menu.ZoomOut"), #selector(MainWindowController.zoomOut(_:)), "-")
             add(menu, L10n.t("Main.Menu.FitData"), #selector(MainWindowController.fitToData(_:)), "0")
+            let downloadedArea = NSMenuItem(
+                title: L10n.t("Main.Menu.DownloadedArea"),
+                action: #selector(MainWindowController.toggleDownloadedArea(_:)),
+                keyEquivalent: "")
+            downloadedArea.target = target
+            downloadedArea.state = mainWindowController.settings.showDownloadedArea ? .on : .off
+            menu.addItem(downloadedArea)
             menu.addItem(.separator())
             add(menu, L10n.t("Main.Menu.TogglePanels"), #selector(MainWindowController.toggleRightPanel(_:)), "p", [.command, .option])
             add(menu, L10n.t("Main.Menu.ImageryOrder") == "Main.Menu.ImageryOrder" ? "Rotate Imagery Order" : L10n.t("Main.Menu.ImageryOrder"), #selector(MainWindowController.rotateImageryOrder(_:)), "`", [.command, .shift])

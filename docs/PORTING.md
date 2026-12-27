@@ -250,7 +250,17 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
       (some panel captions remain English)
 - [~] Settings: subset of tabs (no appearance/theme editor, presets toolbar setup, plugins page,
       accounts); dialog "OK" persists immediately
-- [ ] Welcome / startup splash, relation editor, layers window, preset toolbar setup window,
+- [x] Map rendering parity: bridge/tunnel structure underlays, ford dashes, embankment/cutting
+      terrain ticks, tunnel→surface→bridge depth order, hovered/selection/vertex-handle overlays,
+      name/ref labels (shield only for refs), and the orange downloaded-area overlay (#F08A24 hatch
+      outside DownloadBounds + 2 px outline) with View ▸ Draw boundaries of downloaded data
+- [x] Presets parity: 20 built-in presets + JOSM XML parser matching the original catalog (913
+      presets / 73 groups), PresetService sources + lazy user `presets.xml`, PresetApplyWindow
+      (fields, choice/checkbox/text editors, BuildTagPatch, one-step PatchFeaturesAttributesCommand),
+      geometry filtering + mismatch dialogs, PresetToolbar (pin/menus/icons/remove, persisted
+      `PresetToolbarButtons`), PresetToolbarSetupWindow (lazy tree, pin group/item, pinned list),
+      Presets menu (Open presets panel / Preset toolbar…), tag key/value autocomplete popup
+- [ ] Welcome / startup splash, relation editor, layers window,
       theme package import UI, plugins window, Python terminal
 
 ### Ecosystem
@@ -258,11 +268,12 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
 - [ ] Plugins (manifest/JSON5, installer, trust store, process/native transports) — design in spec 09
 - [ ] CLI `download` / `changeset` / `upload` subcommands (core services exist)
 - [x] JOSM preset catalog: `defaultpresets.xml` parser (groups, chunks/references, item/key/text/
-      combo/check fields), search, localized names, preset browser window (apply fixed tags to the
-      selection, ⇧⌘B)
+      combo/check fields), search with geometry filters, localized names, PresetService, toolbar
+      service/icon catalog/autocomplete
 - [x] Tests: upload core (change XML build/diff, moved-vertex/node-reuse sync, diffResult
       mappings/coverage, full apply, batch phases + reference remap), account store/validation,
-      credential headers, PKCE vector (16 new tests)
+      credential headers, PKCE vector, presets (catalog, XML counts, patch command, toolbar,
+      icons, autocomplete) and vector style classification/modifiers (116 total)
 
 ### Known deviations / fixes vs the original source
 - Null arrays in `settings.json` are treated as empty instead of discarding the whole file.
