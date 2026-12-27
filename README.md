@@ -41,8 +41,8 @@ CoreGraphics / CoreText，不依赖任何第三方包。
 - 右侧面板：图层 / 要素列表（搜索、与画布选择同步）/ 标签编辑
 
 **OSM 与界面**
-- 文件 > 下载 OSM 数据（⇧⌘↓）：按当前视野或手动输入 bbox 下载 OSM API 数据（上限 0.25 平方度），支持
-  Nominatim 地名搜索
+- 文件 > 下载 OSM 数据（⇧⌘↓）：复刻原版的下载窗口 —— 在 OSM 标准瓦片预览图上左键拖拽画选区、右键拖拽平移、滚轮缩放，
+  支持 Nominatim 地名搜索；面积 ≤0.25 平方度走标准 API，≤25 平方度自动改用 Overpass 回退；含进度条、取消、丢弃修改确认与错误映射
 - 设置：语言（原项目 10 种语言）、主题（系统/浅色/深色）、影像源管理（含仅会话有效的访问令牌）、默认导入投影
 - 帮助窗口（快捷键参考）、关于窗口
 - 命令行：`WOSM help | --version | import --input <file> | convert --input <file> --output <file> [--projection id] [--wkt wkt]`
@@ -86,6 +86,8 @@ WOSM_SNAPSHOT_PATH=/tmp/wosm.png \
 WOSM_SNAPSHOT_DELAY=6 \
 build/WOSM.app/Contents/MacOS/WOSM
 # 生成 /tmp/wosm.png 与 /tmp/wosm/{canvas,panel,toolbar,status}.png、/tmp/wosm/info.txt
+# 其他调试开关：WOSM_SELECT_FIRST=1（选中首个要素）、WOSM_DOWNLOAD_PREVIEW=1（打开 OSM 下载窗口）
+# WOSM_DOWNLOAD_SELECT="minLon,minLat,maxLon,maxLat"（预设选区）、WOSM_DOWNLOAD_AUTO=1（自动点击下载）
 ```
 
 测试用二进制样本（PBF、Shapefile、DBF）由 `scripts/gen_test_fixtures.py` 生成到

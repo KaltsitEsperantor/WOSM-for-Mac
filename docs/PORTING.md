@@ -213,8 +213,12 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
 - [x] Feature search field, labels, status bar (coordinates, length, area, selection count)
 
 ### OSM workflows
-- [x] Download by bounding box from the OSM API (0.25 deg² cap) with a dialog prefilled from the
-      viewport and Nominatim place search
+- [x] OSM download window replicated from the original: OSM Standard tile preview map (2 workers,
+      1-tile buffer), left-drag selection rectangle with area/validation status (0.25 deg² standard
+      API, 25 deg² Overpass limit), right-drag pan, pointer-anchored wheel zoom, zoom buttons,
+      gesture hint + attribution link, Nominatim place search with fit-to-bounds, standard API
+      download with 400/413/414 Overpass fallback, indeterminate progress, cancel/canceling state,
+      discard-changes confirmation, error mapping and document replacement
 - [ ] Upload / changesets / `.osc` serializer / revert / accounts / OAuth 2.0 (specs 05, 08 ready)
 - [ ] BetterID AI tag suggestions, update check, startup diagnostics
 
@@ -229,7 +233,7 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
       windows (settings/help) still use the system appearance
 - [x] Settings sheet: language, theme, imagery sources (name/URL/zooms/attribution/access token),
       default import projection + custom WKT
-- [x] Help window, About, data validator window, OSM download sheet
+- [x] Help window, About, data validator window, OSM download sheet (full replica, see above)
 - [x] Localization: 10 original languages (system + 9 explicit), live switch for dialogs/menus
       (some panel captions remain English)
 - [~] Settings: subset of tabs (no appearance/theme editor, presets toolbar setup, plugins page,

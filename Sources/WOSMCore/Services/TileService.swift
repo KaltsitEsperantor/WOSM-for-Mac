@@ -35,6 +35,14 @@ public final class TileService {
         session = URLSession(configuration: config)
     }
 
+    /// Cancels outstanding requests and invalidates the URL session (call when a service is discarded).
+    public func shutdown() {
+        lock.lock()
+        inFlight.removeAll()
+        lock.unlock()
+        session.invalidateAndCancel()
+    }
+
     /// Loads the tile image, falling back to parent tiles when the source defines no-tile
     /// signatures. Completion runs on the main queue; `imageZoom` is the zoom level of the
     /// returned image (equal to `z` for exact tiles, smaller for scaled-up parent tiles).

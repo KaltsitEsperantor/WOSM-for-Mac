@@ -879,79 +879,42 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func showDownloadDialog(_ sender: Any?) {
         guard downloadController == nil, let window = window else { return }
-        let controller = OSMDownloadController(bounds: canvas.visibleGeoBounds)
+        let controller = OSMDownloadController()
         downloadController = controller
-        controller.onCancel = { [weak self] in
-            guard let self = self else { return }
-            self.window?.endSheet(controller.window!)
-            self.downloadController = nil
+        controller.onReplaceDocument = { [weak self] document in
+            guard let self = self else { return false }
+            if self.session.isDirty {
+                guard let sheet = controller.window else { return false }
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = L10n.t("Main.Confirm.DiscardTitle") == "Main.Confirm.DiscardTitle" ? "Discard unsaved changes?" : L10n.t("Main.Confirm.DiscardTitle")
+                alert.informativeText = "Downloading OpenStreetMap data replaces the current map. The current map has unsaved changes."
+                alert.addButton(withTitle: "Discard")
+                alert.addButton(withTitle: L10n.t("Common.Cancel"))
+                guard alert.runModal() == .alertFirstButtonReturn else { return false }
+                _ = sheet
+            }
+            self.adoptDocument(document)
+            let bounds = document.downloadBounds
+            if let bounds = bounds, bounds.isValid { self.canvas.fit(to: bounds) }
+            let message = "Downloaded \(document.features.count) features"
+            self.showStatus(message)
+            self.showToast(title: L10n.t("Osm.Download.Title"), message: message, isError: false)
+            return true
         }
-        controller.onDownload = { [weak self] bounds in
-            guard let self = self else { return }
-            self.window?.endSheet(controller.window!)
-            self.downloadController = nil
-            self.startOsmDownload(bounds)
+        controller.onClosed = { [weak self] in
+            self?.downloadController = nil
+            self?.window?.makeFirstResponder(self?.canvas)
         }
         window.beginSheet(controller.window!, completionHandler: nil)
     }
 
-    private func startOsmDownload(_ bounds: GeoBounds) {
-        guard bounds.isValid else {
-            Alerts.showError(on: window, title: L10n.t("Osm.Download.Title"), message: "The selected bounding box is invalid.")
-            return
-        }
-        let width = bounds.maxLongitude - bounds.minLongitude
-        let height = bounds.maxLatitude - bounds.minLatitude
-        if width * height > 0.25 {
-            Alerts.showError(on: window, title: L10n.t("Osm.Download.Title"), message: "The selected area is too large (maximum 0.25 square degrees). Zoom in and try again.")
-            return
-        }
-        let bbox = "\(GeoFormat.number(bounds.minLongitude)),\(GeoFormat.number(bounds.minLatitude)),\(GeoFormat.number(bounds.maxLongitude)),\(GeoFormat.number(bounds.maxLatitude))"
-        guard let url = URL(string: "https://api.openstreetmap.org/api/0.6/map?bbox=\(bbox)") else { return }
-        showStatus("Downloading OSM data…")
-        var request = URLRequest(url: url)
-        request.setValue("WOSM-macOS/\(AppInfo.version) (OpenStreetMap editor)", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 120
-        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                if let error = error {
-                    self.showStatus("OSM download failed")
-                    self.showToast(title: L10n.t("Osm.Download.Title"), message: error.localizedDescription, isError: true)
-                    return
-                }
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                guard status == 200, let data = data else {
-                    let message: String
-                    switch status {
-                    case 400: message = "The OSM server rejected this area. Shrink the selected area and try again."
-                    case 429: message = "The OSM server received too many requests. Try again later."
-                    default: message = "The OSM server returned HTTP \(status). Try again later."
-                    }
-                    self.showStatus("OSM download failed")
-                    self.showToast(title: L10n.t("Osm.Download.Title"), message: message, isError: true)
-                    return
-                }
-                do {
-                    let document = try OsmXmlFormat.read(data: data, options: SpatialImportOptions())
-                    document.name = "OSM \(bbox).osm"
-                    document.sourceFormat = .osmXml
-                    document.downloadBounds = bounds
-                    document.markClean(compactOsmHistory: true)
-                    self.confirmDiscardIfNeeded {
-                        self.adoptDocument(document)
-                        self.canvas.fit(to: bounds)
-                        let message = "Downloaded \(document.features.count) features"
-                        self.showStatus(message)
-                        self.showToast(title: L10n.t("Osm.Download.Title"), message: message, isError: false)
-                    }
-                } catch {
-                    self.showToast(title: L10n.t("Osm.Download.Title"), message: error.localizedDescription, isError: true)
-                }
-            }
-        }
-        task.resume()
+    /// Developer/CI hook: opens the OSM download sheet for snapshot verification.
+    func debugOpenDownloadSheet() {
+        showDownloadDialog(nil)
     }
+
+    var debugDownloadController: OSMDownloadController? { downloadController }
 
     // MARK: - Menu actions: Edit
 

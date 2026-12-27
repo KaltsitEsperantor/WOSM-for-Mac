@@ -53,6 +53,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let file = env["WOSM_OPEN_FILE"], !file.isEmpty {
                 mainWindowController.openFile(path: file)
             }
+            let parseBounds: (String) -> GeoBounds? = { text in
+                let parts = text.split(separator: ",").compactMap { Double($0) }
+                guard parts.count == 4 else { return nil }
+                return GeoBounds(minLongitude: parts[0], minLatitude: parts[1], maxLongitude: parts[2], maxLatitude: parts[3])
+            }
+            if env["WOSM_DOWNLOAD_PREVIEW"] == "1" || env["WOSM_DOWNLOAD_AUTO"] == "1" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    self.mainWindowController.debugOpenDownloadSheet()
+                }
+                if let selectionText = env["WOSM_DOWNLOAD_SELECT"], let bounds = parseBounds(selectionText) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                        self.mainWindowController.debugDownloadController?.debugSetSelection(bounds)
+                    }
+                }
+                if env["WOSM_DOWNLOAD_AUTO"] == "1" {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+                        self.mainWindowController.debugDownloadController?.debugStartDownload()
+                    }
+                }
+            }
             if env["WOSM_SELECT_FIRST"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                     self.mainWindowController.debugSelectFirstFeature()
@@ -81,6 +101,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             }
                         }
                     }
+                    if let sheet = window.attachedSheet, let sheetFrame = sheet.contentView?.superview?.layer {
+                        let sw = Int(sheetFrame.bounds.width), sh = Int(sheetFrame.bounds.height)
+                        if sw > 0, sh > 0, let ctx = CGContext(data: nil, width: sw, height: sh, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                            sheetFrame.render(in: ctx)
+                            if let image = ctx.makeImage(), let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
+                                try? data.write(to: URL(fileURLWithPath: (snapshotPath as NSString).deletingPathExtension + "-sheet-layer.png"))
+                            }
+                        }
+                    }
                     let directory = (snapshotPath as NSString).deletingPathExtension
                     try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: nil)
                     for (name, component) in self.mainWindowController.snapshotComponents() {
@@ -95,6 +124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let info = "zoom=\(self.mainWindowController.debugZoom) canvas=\(self.mainWindowController.debugCanvasSize) features=\(self.mainWindowController.session.activeLayer.features.count)\n"
                     try? info.write(toFile: directory + "/info.txt", atomically: true, encoding: .utf8)
                     try? (self.mainWindowController.diagnosticsSummary() + "\n\n" + self.mainWindowController.layerTreeDump()).write(toFile: directory + "/details.txt", atomically: true, encoding: .utf8)
+                }
+                if let window = self.mainWindowController.window, let sheet = window.attachedSheet {
+                    window.endSheet(sheet)
                 }
                 NSApp.terminate(nil)
             }
