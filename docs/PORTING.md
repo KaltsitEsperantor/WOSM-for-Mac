@@ -187,8 +187,11 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
 - [x] TileDiskCache (identity hash, `.notile` markers, age/size trim), TileMemoryCache (LRU),
       TileImageValidator (byte-level PNG/JPEG/GIF/BMP header validation), TileService
       (HTTP fetch, no-tile ETag/MD5 signatures, parent-tile fallback, in-flight de-duplication)
-- [~] Tile orchestration: single active zoom with 12 requests per draw pass (no staging/promotion
-      layers, predictive prefetch, Bing metadata or auto max-zoom detection yet)
+- [x] Tile orchestration: dual-buffer staging with promotion at 98% coverage (previous layer kept
+      as scaled fallback), 8 global / per-source workers (2 OSM, 4 MemorySaver, 8 Responsive),
+      no-tile signatures with correctly positioned parent-tile fallback, predictive prefetch after
+      promotion, nearest-neighbour pixel-snapped drawing
+- [ ] Bing metadata/auto max-zoom detection, wheel/resize render debounce timers
 - [x] Layers panel: visibility, opacity, add from presets, remove, rotate raster order, primary
 - [x] Vector styling: feature classification, light/dark paint tables, casing, dashes, labels
 - [ ] Reference images, seasonal animation layer
@@ -216,8 +219,14 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
 - [ ] BetterID AI tag suggestions, update check, startup diagnostics
 
 ### UI
-- [x] AppKit main window: menu bar, toolbar, map canvas, right panel (layers/features/tags),
-      status bar, themed palette (system/light/dark)
+- [x] AppKit main window replicating the original layout: icon toolbar (Lucide SVGs, same icon
+      names as MahApps IconPacks), 60px left tool rail with active highlight, zoom row + bordered
+      map viewport with attribution card, right panel with three bordered cards (Layers with
+      grip/primary radio/Hide-Show button/kind + selected-layer options card; editable tag editor
+      grid; features grid with search, Tag presets & Command history expanders), status bar
+      (document/measurement/pointer/count/panel toggle) and bottom-right toast overlay
+- [~] Light/dark theme switches the window appearance for AppKit controls; some secondary
+      windows (settings/help) still use the system appearance
 - [x] Settings sheet: language, theme, imagery sources (name/URL/zooms/attribution/access token),
       default import projection + custom WKT
 - [x] Help window, About, data validator window, OSM download sheet

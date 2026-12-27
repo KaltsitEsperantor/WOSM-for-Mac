@@ -1,217 +1,502 @@
 import AppKit
 import WOSMCore
 
-/// Right-side dock: Layers (imagery/data visibility, opacity, add/remove), Features (list +
-/// search synced with canvas selection) and Tags (edit the single selected feature).
-final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
-    let root: ThemedView = ThemedView()
-    private let session: EditorSession
-    private let settings: AppSettings
+/// Right-side dock mirroring the original WPF layout: three bordered cards stacked vertically —
+/// Layers (row 0), Tag editor (row 2) and Features + presets/history (row 4).
+final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSTextFieldDelegate {
+    let root = ThemedView()
 
+    // Callbacks
     var onLayersChanged: (() -> Void)?
     var onSessionSelectionChanged: (() -> Void)?
     var onStatus: ((String) -> Void)?
+    var onOpenSettings: (() -> Void)?
+    var onOpenPresetBrowser: (() -> Void)?
 
+    private let session: EditorSession
+    private let settings: AppSettings
+    private let catalog = TagPresetCatalog.shared
+
+    // Cards
+    private let layersCard = RightPanelView.makeCard()
+    private let tagCard = RightPanelView.makeCard()
+    private let featuresCard = RightPanelView.makeCard()
+
+    // MARK: Layers card state
     private let layersTable = NSTableView()
-    private let featuresTable = NSTableView()
-    private let tagsTable = NSTableView()
-    private let searchField = NSSearchField()
-    private let opacitySlider = NSSlider(value: 1, minValue: 0, maxValue: 1, target: nil, action: nil)
-    private let addImageryButton = NSButton()
+    private let layersSummary = NSTextField.label("", size: 10, color: ThemeUI.mutedText)
+    private let zoomLimitLabel = NSTextField.label("", size: 10, color: ThemeUI.mutedText)
+    private let addImageButton = NSButton()
+    private let settingsButton = NSButton()
     private let removeLayerButton = NSButton()
-    private let rotateButton = NSButton()
-    private let layersSummary = NSTextField.label("")
-    private let featuresSummary = NSTextField.label("")
-    private let tagsSummary = NSTextField.label("")
+    private let optionsBox = ThemedView()
+    private let showLayerCheckbox = NSButton()
+    private let opacityPercentLabel = NSTextField.label("100%", size: 10, color: ThemeUI.mutedText)
+    private let opacitySlider = NSSlider(value: 100, minValue: 0, maxValue: 100, target: nil, action: nil)
+    private var layerRows: [MapImageLayer] = []
+    private var isReloadingLayers = false
+
+    // MARK: Tag editor card state
+    private let tagSummaryLabel = NSTextField.label("No selection", size: 12, color: ThemeUI.text, weight: .semibold)
+    private let tagsTable = NSTableView()
     private let keyField = NSTextField()
     private let valueField = NSTextField()
-    private let applyTagButton = NSButton()
-    private let deleteTagButton = NSButton()
-
-    private var layerRows: [MapImageLayer] = []
-    private var featureRows: [MapFeature] = []
+    private let addTagButton = NSButton()
     private var tagRows: [(key: String, value: String)] = []
+
+    // MARK: Features card state
+    private let featureCountLabel = NSTextField.label("0 features", size: 10, color: ThemeUI.mutedText)
+    private let modifyPresetButton = NSButton()
+    private let searchField = NSSearchField()
+    private let clearSearchButton = NSButton()
+    private let presetHeaderButton = NSButton()
+    private let presetContent = NSView()
+    private let presetSearchField = NSTextField()
+    private let presetPopup = NSPopUpButton()
+    private let presetSummaryLabel = NSTextField.label("", size: 11, color: ThemeUI.mutedText)
+    private let applyPresetButton = NSButton()
+    private let pinPresetButton = NSButton()
+    private var presetMatches: [TagPreset] = []
+
+    private let historyHeaderButton = NSButton()
+    private let historyContent = NSView()
+    private let historyTable = NSTableView()
+    private let restoreHistoryButton = NSButton()
+    private var historyRows: [(title: String, isApplied: Bool)] = []
+    private var isPresetExpanded = false
+    private var isHistoryExpanded = false
+
+    private let featuresTable = NSTableView()
+    private var featureRows: [MapFeature] = []
     private var isSyncingSelection = false
-    private var isReloadingLayers = false
 
     init(session: EditorSession, settings: AppSettings) {
         self.session = session
         self.settings = settings
         super.init()
-        buildLayout()
+        root.background = ThemeUI.window
+        root.translatesAutoresizingMaskIntoConstraints = false
+        buildCardsLayout()
+        buildLayersCard()
+        buildTagCard()
+        buildFeaturesCard()
         reloadLayers()
-        reloadFeatures()
         reloadTags()
+        reloadFeatures()
     }
 
-    // MARK: Layout
+    private static func makeCard() -> ThemedView {
+        let card = ThemedView()
+        card.background = ThemeUI.surface
+        card.drawsBorder = true
+        card.cornerRadius = 2
+        card.translatesAutoresizingMaskIntoConstraints = false
+        return card
+    }
 
-    private func buildLayout() {
-        root.background = ThemeUI.surface
-        root.translatesAutoresizingMaskIntoConstraints = false
+    private func buildCardsLayout() {
+        for card in [layersCard, tagCard, featuresCard] { root.addSubview(card) }
+        NSLayoutConstraint.activate([
+            layersCard.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
+            layersCard.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 6),
+            layersCard.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -6),
+            layersCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 140),
+            tagCard.topAnchor.constraint(equalTo: layersCard.bottomAnchor, constant: 6),
+            tagCard.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 6),
+            tagCard.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -6),
+            tagCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            featuresCard.topAnchor.constraint(equalTo: tagCard.bottomAnchor, constant: 6),
+            featuresCard.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 6),
+            featuresCard.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -6),
+            featuresCard.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -6),
+            featuresCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 170),
+        ])
+        let layersRatio = layersCard.heightAnchor.constraint(equalTo: tagCard.heightAnchor, multiplier: 1.08)
+        layersRatio.priority = NSLayoutConstraint.Priority(700)
+        layersRatio.isActive = true
+        let featuresRatio = featuresCard.heightAnchor.constraint(equalTo: tagCard.heightAnchor, multiplier: 1.06)
+        featuresRatio.priority = NSLayoutConstraint.Priority(700)
+        featuresRatio.isActive = true
+    }
 
-        let layersHeader = NSTextField.label(L10n.t("Main.Layers.Title") == "Main.Layers.Title" ? "Layers" : L10n.t("Main.Layers.Title"), size: 12, color: ThemeUI.text, weight: .semibold)
-        layersSummary.font = NSFont.systemFont(ofSize: 10)
-        layersSummary.textColor = ThemeUI.mutedText
-        configureTable(layersTable)
-        layersTable.allowsEmptySelection = false
-        let checkColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("visible"))
-        checkColumn.width = 26
-        checkColumn.minWidth = 26
-        checkColumn.maxWidth = 26
-        let nameColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
-        nameColumn.width = 250
-        layersTable.addTableColumn(checkColumn)
-        layersTable.addTableColumn(nameColumn)
-        layersTable.headerView = nil
-        layersTable.rowHeight = 22
-        let layersScroll = makeScrollView(for: layersTable)
+    // MARK: - Button helpers
 
-        addImageryButton.title = L10n.t("Main.Layers.AddImagery") == "Main.Layers.AddImagery" ? "Add imagery" : L10n.t("Main.Layers.AddImagery")
-        addImageryButton.bezelStyle = .rounded
-        addImageryButton.controlSize = .small
-        addImageryButton.font = NSFont.systemFont(ofSize: 11)
-        addImageryButton.target = self
-        addImageryButton.action = #selector(showAddImageryMenu(_:))
+    private func smallButton(_ title: String, _ action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.font = NSFont.systemFont(ofSize: 11)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }
+
+    private func iconButton(_ icon: String, size: CGFloat, tooltip: String, action: Selector) -> NSButton {
+        let button = NSButton()
+        button.isBordered = false
+        button.image = LucideIcon.image(icon, size: size)
+        button.imagePosition = .imageOnly
+        button.toolTip = tooltip
+        button.target = self
+        button.action = action
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }
+
+    // MARK: - Layers card
+
+    private func buildLayersCard() {
+        let title = NSTextField.label(L10n.t("Main.Layers.Title") == "Main.Layers.Title" ? "Layers" : L10n.t("Main.Layers.Title"), size: 12, color: ThemeUI.text, weight: .semibold)
+        zoomLimitLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        addImageButton.title = L10n.t("Main.Layers.AddImage") == "Main.Layers.AddImage" ? "Add image" : L10n.t("Main.Layers.AddImage")
+        addImageButton.bezelStyle = .rounded
+        addImageButton.controlSize = .small
+        addImageButton.font = NSFont.systemFont(ofSize: 11)
+        addImageButton.target = self
+        addImageButton.action = #selector(showAddImageryMenu(_:))
+        addImageButton.toolTip = L10n.t("Main.Layers.AddReferenceImage") == "Main.Layers.AddReferenceImage" ? "Add image/PDF" : L10n.t("Main.Layers.AddReferenceImage")
+        settingsButton.title = L10n.t("Common.Settings")
+        settingsButton.bezelStyle = .rounded
+        settingsButton.controlSize = .small
+        settingsButton.font = NSFont.systemFont(ofSize: 11)
+        settingsButton.target = self
+        settingsButton.action = #selector(openSettings(_:))
         removeLayerButton.title = L10n.t("Common.Remove")
         removeLayerButton.bezelStyle = .rounded
         removeLayerButton.controlSize = .small
         removeLayerButton.font = NSFont.systemFont(ofSize: 11)
         removeLayerButton.target = self
         removeLayerButton.action = #selector(removeLayer(_:))
-        rotateButton.title = L10n.t("Main.Menu.ImageryOrder") == "Main.Menu.ImageryOrder" ? "Rotate" : L10n.t("Main.Menu.ImageryOrder")
-        rotateButton.bezelStyle = .rounded
-        rotateButton.controlSize = .small
-        rotateButton.font = NSFont.systemFont(ofSize: 11)
-        rotateButton.target = self
-        rotateButton.action = #selector(rotateOrder(_:))
+        for b in [addImageButton, settingsButton, removeLayerButton] { b.translatesAutoresizingMaskIntoConstraints = false }
 
-        let layerButtons = NSStackView(views: [addImageryButton, removeLayerButton, rotateButton])
-        layerButtons.orientation = .horizontal
-        layerButtons.spacing = 4
-        layerButtons.translatesAutoresizingMaskIntoConstraints = false
+        let header = NSStackView(views: [title, zoomLimitLabel, addImageButton, settingsButton, removeLayerButton])
+        header.orientation = .horizontal
+        header.spacing = 6
+        header.alignment = .centerY
+        header.translatesAutoresizingMaskIntoConstraints = false
+        layersCard.addSubview(header)
 
-        let opacityLabel = NSTextField.label("Opacity", size: 10, color: ThemeUI.mutedText)
+        // Selected-layer options card (surfaceAlt, border, radius 2).
+        optionsBox.background = ThemeUI.surfaceAlt
+        optionsBox.drawsBorder = true
+        optionsBox.cornerRadius = 2
+        optionsBox.translatesAutoresizingMaskIntoConstraints = false
+        layersCard.addSubview(optionsBox)
+
+        showLayerCheckbox.title = L10n.t("Main.Layers.ShowLayer") == "Main.Layers.ShowLayer" ? "Show layer" : L10n.t("Main.Layers.ShowLayer")
+        showLayerCheckbox.setButtonType(.switch)
+        showLayerCheckbox.font = NSFont.systemFont(ofSize: 11)
+        showLayerCheckbox.translatesAutoresizingMaskIntoConstraints = false
+        showLayerCheckbox.target = self
+        showLayerCheckbox.action = #selector(showLayerCheckChanged(_:))
+        let opacityLabel = NSTextField.label(L10n.t("Main.Layers.Opacity") == "Main.Layers.Opacity" ? "Opacity" : L10n.t("Main.Layers.Opacity"), size: 10, color: ThemeUI.mutedText)
+        opacityPercentLabel.alignment = .right
+        let opacityHeader = NSStackView(views: [opacityLabel, NSView(), opacityPercentLabel])
+        opacityHeader.orientation = .horizontal
+        opacityHeader.translatesAutoresizingMaskIntoConstraints = false
         opacitySlider.translatesAutoresizingMaskIntoConstraints = false
         opacitySlider.controlSize = .small
         opacitySlider.isContinuous = true
         opacitySlider.target = self
         opacitySlider.action = #selector(opacityChanged(_:))
-        let opacityRow = NSStackView(views: [opacityLabel, opacitySlider])
-        opacityRow.orientation = .horizontal
-        opacityRow.spacing = 6
-        opacityRow.translatesAutoresizingMaskIntoConstraints = false
+        let scaleRow = NSStackView(views: [NSTextField.label("0%", size: 10, color: ThemeUI.mutedText), NSView(), NSTextField.label("50%", size: 10, color: ThemeUI.mutedText), NSView(), NSTextField.label("100%", size: 10, color: ThemeUI.mutedText)])
+        scaleRow.orientation = .horizontal
+        scaleRow.distribution = .fill
+        scaleRow.translatesAutoresizingMaskIntoConstraints = false
+        for v in [showLayerCheckbox, opacityHeader, opacitySlider, scaleRow] { optionsBox.addSubview(v) }
+        NSLayoutConstraint.activate([
+            showLayerCheckbox.topAnchor.constraint(equalTo: optionsBox.topAnchor, constant: 4),
+            showLayerCheckbox.leadingAnchor.constraint(equalTo: optionsBox.leadingAnchor, constant: 8),
+            opacityHeader.topAnchor.constraint(equalTo: showLayerCheckbox.bottomAnchor, constant: 2),
+            opacityHeader.leadingAnchor.constraint(equalTo: optionsBox.leadingAnchor, constant: 8),
+            opacityHeader.trailingAnchor.constraint(equalTo: optionsBox.trailingAnchor, constant: -8),
+            opacitySlider.topAnchor.constraint(equalTo: opacityHeader.bottomAnchor, constant: 2),
+            opacitySlider.leadingAnchor.constraint(equalTo: optionsBox.leadingAnchor, constant: 8),
+            opacitySlider.trailingAnchor.constraint(equalTo: optionsBox.trailingAnchor, constant: -8),
+            scaleRow.topAnchor.constraint(equalTo: opacitySlider.bottomAnchor, constant: 0),
+            scaleRow.leadingAnchor.constraint(equalTo: optionsBox.leadingAnchor, constant: 8),
+            scaleRow.trailingAnchor.constraint(equalTo: optionsBox.trailingAnchor, constant: -8),
+            scaleRow.bottomAnchor.constraint(equalTo: optionsBox.bottomAnchor, constant: -3),
+        ])
 
-        let featuresHeader = NSTextField.label(L10n.t("Main.Features.Title") == "Main.Features.Title" ? "Features" : L10n.t("Main.Features.Title"), size: 12, color: ThemeUI.text, weight: .semibold)
-        featuresSummary.font = NSFont.systemFont(ofSize: 10)
-        featuresSummary.textColor = ThemeUI.mutedText
-        searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.placeholderString = L10n.t("Main.Menu.FindFeatures") == "Main.Menu.FindFeatures" ? "Search features" : L10n.t("Main.Menu.FindFeatures")
-        searchField.controlSize = .small
-        searchField.font = NSFont.systemFont(ofSize: 11)
-        searchField.delegate = self
-        searchField.target = self
-        searchField.action = #selector(searchChanged(_:))
-        configureTable(featuresTable)
-        featuresTable.allowsMultipleSelection = true
-        let featureColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("feature"))
-        featureColumn.width = 280
-        featuresTable.addTableColumn(featureColumn)
-        featuresTable.headerView = nil
-        featuresTable.rowHeight = 20
-        let featuresScroll = makeScrollView(for: featuresTable)
+        // Layer list.
+        configureTable(layersTable, rowHeight: 28)
+        layersTable.headerView = nil
+        layersTable.allowsEmptySelection = false
+        let layerColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("layer"))
+        layerColumn.width = 320
+        layersTable.addTableColumn(layerColumn)
+        let layersScroll = makeScrollView(for: layersTable)
+        layersCard.addSubview(layersScroll)
+        layersSummary.translatesAutoresizingMaskIntoConstraints = false
 
-        let tagsHeader = NSTextField.label("Tags", size: 12, color: ThemeUI.text, weight: .semibold)
-        tagsSummary.font = NSFont.systemFont(ofSize: 10)
-        tagsSummary.textColor = ThemeUI.mutedText
-        configureTable(tagsTable)
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: layersCard.topAnchor, constant: 6),
+            header.leadingAnchor.constraint(equalTo: layersCard.leadingAnchor, constant: 8),
+            header.trailingAnchor.constraint(equalTo: layersCard.trailingAnchor, constant: -8),
+            title.widthAnchor.constraint(greaterThanOrEqualToConstant: 36),
+            layersScroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
+            layersScroll.leadingAnchor.constraint(equalTo: layersCard.leadingAnchor, constant: 4),
+            layersScroll.trailingAnchor.constraint(equalTo: layersCard.trailingAnchor, constant: -4),
+            layersScroll.bottomAnchor.constraint(equalTo: optionsBox.topAnchor, constant: -4),
+            optionsBox.leadingAnchor.constraint(equalTo: layersCard.leadingAnchor, constant: 8),
+            optionsBox.trailingAnchor.constraint(equalTo: layersCard.trailingAnchor, constant: -8),
+            optionsBox.bottomAnchor.constraint(equalTo: layersCard.bottomAnchor, constant: -8),
+        ])
+    }
+
+    // MARK: - Tag editor card
+
+    private func buildTagCard() {
+        tagSummaryLabel.translatesAutoresizingMaskIntoConstraints = false
+        tagSummaryLabel.lineBreakMode = .byTruncatingTail
+        tagCard.addSubview(tagSummaryLabel)
+
+        configureTable(tagsTable, rowHeight: 24)
         let keyColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("key"))
         keyColumn.title = "Key"
-        keyColumn.width = 105
+        keyColumn.width = 108
+        keyColumn.minWidth = 70
         let valueColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("value"))
         valueColumn.title = "Value"
-        valueColumn.width = 180
+        valueColumn.width = 170
+        let deleteColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("delete"))
+        deleteColumn.title = ""
+        deleteColumn.width = 28
+        deleteColumn.minWidth = 28
+        deleteColumn.maxWidth = 28
         tagsTable.addTableColumn(keyColumn)
         tagsTable.addTableColumn(valueColumn)
-        tagsTable.rowHeight = 20
+        tagsTable.addTableColumn(deleteColumn)
+        tagsTable.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         let tagsScroll = makeScrollView(for: tagsTable)
+        tagCard.addSubview(tagsScroll)
 
         keyField.translatesAutoresizingMaskIntoConstraints = false
         keyField.controlSize = .small
         keyField.font = NSFont.systemFont(ofSize: 11)
         keyField.placeholderString = "Key"
+        keyField.delegate = self
+        keyField.isAutomaticTextCompletionEnabled = false
         valueField.translatesAutoresizingMaskIntoConstraints = false
         valueField.controlSize = .small
         valueField.font = NSFont.systemFont(ofSize: 11)
         valueField.placeholderString = "Value"
-        applyTagButton.title = L10n.t("Common.Add")
-        applyTagButton.bezelStyle = .rounded
-        applyTagButton.controlSize = .small
-        applyTagButton.font = NSFont.systemFont(ofSize: 11)
-        applyTagButton.target = self
-        applyTagButton.action = #selector(applyTag(_:))
-        deleteTagButton.title = L10n.t("Common.Delete")
-        deleteTagButton.bezelStyle = .rounded
-        deleteTagButton.controlSize = .small
-        deleteTagButton.font = NSFont.systemFont(ofSize: 11)
-        deleteTagButton.target = self
-        deleteTagButton.action = #selector(deleteTag(_:))
+        valueField.delegate = self
+        addTagButton.title = L10n.t("Common.Add")
+        addTagButton.bezelStyle = .rounded
+        addTagButton.controlSize = .small
+        addTagButton.font = NSFont.systemFont(ofSize: 11)
+        addTagButton.target = self
+        addTagButton.action = #selector(applyTag(_:))
+        let addRow = NSStackView(views: [keyField, valueField, addTagButton])
+        addRow.orientation = .horizontal
+        addRow.spacing = 4
+        addRow.translatesAutoresizingMaskIntoConstraints = false
+        tagCard.addSubview(addRow)
 
-        let tagFields = NSStackView(views: [keyField, valueField, applyTagButton])
-        tagFields.orientation = .horizontal
-        tagFields.spacing = 4
-        tagFields.translatesAutoresizingMaskIntoConstraints = false
-        let tagButtons = NSStackView(views: [deleteTagButton, tagsSummary])
-        tagButtons.orientation = .horizontal
-        tagButtons.spacing = 6
-        tagButtons.translatesAutoresizingMaskIntoConstraints = false
-
-        let stack = NSStackView(views: [layersHeader, layersSummary, layersScroll, layerButtons, opacityRow, separator(),
-                                        featuresHeader, featuresSummary, searchField, featuresScroll, separator(),
-                                        tagsHeader, tagsScroll, tagFields, tagButtons])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 5
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 8),
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -8),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
-            layersScroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            layersScroll.heightAnchor.constraint(equalToConstant: 112),
-            layerButtons.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
-            opacityRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            featuresSummary.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            searchField.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            featuresScroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            tagsScroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            tagFields.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            keyField.widthAnchor.constraint(equalToConstant: 96),
-            featuresScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
-            tagsScroll.heightAnchor.constraint(equalToConstant: 140),
+            tagSummaryLabel.topAnchor.constraint(equalTo: tagCard.topAnchor, constant: 6),
+            tagSummaryLabel.leadingAnchor.constraint(equalTo: tagCard.leadingAnchor, constant: 8),
+            tagSummaryLabel.trailingAnchor.constraint(equalTo: tagCard.trailingAnchor, constant: -8),
+            tagsScroll.topAnchor.constraint(equalTo: tagSummaryLabel.bottomAnchor, constant: 4),
+            tagsScroll.leadingAnchor.constraint(equalTo: tagCard.leadingAnchor, constant: 4),
+            tagsScroll.trailingAnchor.constraint(equalTo: tagCard.trailingAnchor, constant: -4),
+            tagsScroll.bottomAnchor.constraint(equalTo: addRow.topAnchor, constant: -4),
+            addRow.leadingAnchor.constraint(equalTo: tagCard.leadingAnchor, constant: 8),
+            addRow.trailingAnchor.constraint(equalTo: tagCard.trailingAnchor, constant: -8),
+            addRow.bottomAnchor.constraint(equalTo: tagCard.bottomAnchor, constant: -8),
+            keyField.widthAnchor.constraint(equalTo: valueField.widthAnchor, multiplier: 0.62),
         ])
-        let ratio = featuresScroll.heightAnchor.constraint(equalTo: layersScroll.heightAnchor, multiplier: 1.3)
-        ratio.priority = NSLayoutConstraint.Priority(500)
-        ratio.isActive = true
     }
 
-    private func separator() -> NSBox {
-        let box = NSBox()
-        box.boxType = .separator
-        box.translatesAutoresizingMaskIntoConstraints = false
-        box.widthAnchor.constraint(greaterThanOrEqualToConstant: 10).isActive = true
-        return box
+    // MARK: - Features card
+
+    private func buildFeaturesCard() {
+        let title = NSTextField.label(L10n.t("Main.Features.Title") == "Main.Features.Title" ? "Map features" : L10n.t("Main.Features.Title"), size: 12, color: ThemeUI.text, weight: .semibold)
+        modifyPresetButton.title = L10n.t("Main.Presets.Modify") == "Main.Presets.Modify" ? "Modify preset..." : L10n.t("Main.Presets.Modify")
+        modifyPresetButton.bezelStyle = .rounded
+        modifyPresetButton.controlSize = .small
+        modifyPresetButton.font = NSFont.systemFont(ofSize: 11)
+        modifyPresetButton.target = self
+        modifyPresetButton.action = #selector(openPresetBrowser(_:))
+        let header = NSStackView(views: [title, featureCountLabel, NSView(), modifyPresetButton])
+        header.orientation = .horizontal
+        header.spacing = 6
+        header.alignment = .centerY
+        header.translatesAutoresizingMaskIntoConstraints = false
+
+        // Feature search row: search icon, search field, clear button.
+        let searchIcon = NSImageView()
+        searchIcon.image = LucideIcon.image("search", size: 16)
+        searchIcon.translatesAutoresizingMaskIntoConstraints = false
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        searchField.controlSize = .small
+        searchField.font = NSFont.systemFont(ofSize: 11)
+        searchField.placeholderString = L10n.t("Main.Features.SearchTooltip") == "Main.Features.SearchTooltip" ? "Search features by ID, type, OSM ID, or tags" : L10n.t("Main.Features.SearchTooltip")
+        searchField.delegate = self
+        searchField.target = self
+        searchField.action = #selector(searchChanged(_:))
+        clearSearchButton.image = LucideIcon.image("x", size: 14)
+        clearSearchButton.isBordered = false
+        clearSearchButton.imagePosition = .imageOnly
+        clearSearchButton.toolTip = L10n.t("Main.Features.ClearSearch") == "Main.Features.ClearSearch" ? "Clear search" : L10n.t("Main.Features.ClearSearch")
+        clearSearchButton.target = self
+        clearSearchButton.action = #selector(clearSearch(_:))
+        clearSearchButton.translatesAutoresizingMaskIntoConstraints = false
+        let searchRow = NSStackView(views: [searchIcon, searchField, clearSearchButton])
+        searchRow.orientation = .horizontal
+        searchRow.spacing = 4
+        searchRow.alignment = .centerY
+        searchRow.translatesAutoresizingMaskIntoConstraints = false
+
+        // Tag presets expander (visible only when something is selected).
+        configureExpanderHeader(presetHeaderButton, title: L10n.t("Main.Presets.Title") == "Main.Presets.Title" ? "Tag presets" : L10n.t("Main.Presets.Title"), expanded: false)
+        presetContent.translatesAutoresizingMaskIntoConstraints = false
+        presetContent.isHidden = true
+        presetSearchField.translatesAutoresizingMaskIntoConstraints = false
+        presetSearchField.controlSize = .small
+        presetSearchField.font = NSFont.systemFont(ofSize: 11)
+        presetSearchField.placeholderString = L10n.t("Main.Presets.Search") == "Main.Presets.Search" ? "Search presets" : L10n.t("Main.Presets.Search")
+        presetSearchField.delegate = self
+        presetPopup.translatesAutoresizingMaskIntoConstraints = false
+        presetPopup.controlSize = .small
+        presetPopup.font = NSFont.systemFont(ofSize: 11)
+        presetPopup.target = self
+        presetPopup.action = #selector(presetSelectionChanged(_:))
+        presetSummaryLabel.translatesAutoresizingMaskIntoConstraints = false
+        presetSummaryLabel.font = NSFont(name: "Menlo", size: 11) ?? NSFont.systemFont(ofSize: 11)
+        presetSummaryLabel.lineBreakMode = .byTruncatingTail
+        presetSummaryLabel.maximumNumberOfLines = 2
+        applyPresetButton.title = "Apply preset..."
+        applyPresetButton.bezelStyle = .rounded
+        applyPresetButton.controlSize = .small
+        applyPresetButton.font = NSFont.systemFont(ofSize: 11)
+        applyPresetButton.target = self
+        applyPresetButton.action = #selector(applySelectedPreset(_:))
+        applyPresetButton.isEnabled = false
+        pinPresetButton.title = L10n.t("Main.Presets.PinToToolbar") == "Main.Presets.PinToToolbar" ? "Pin to toolbar" : L10n.t("Main.Presets.PinToToolbar")
+        pinPresetButton.bezelStyle = .rounded
+        pinPresetButton.controlSize = .small
+        pinPresetButton.font = NSFont.systemFont(ofSize: 11)
+        pinPresetButton.isEnabled = false
+        let presetButtons = NSStackView(views: [NSView(), applyPresetButton, pinPresetButton])
+        presetButtons.orientation = .horizontal
+        presetButtons.spacing = 6
+        presetButtons.translatesAutoresizingMaskIntoConstraints = false
+        for v in [presetSearchField, presetPopup, presetSummaryLabel, presetButtons] { presetContent.addSubview(v) }
+        NSLayoutConstraint.activate([
+            presetSearchField.topAnchor.constraint(equalTo: presetContent.topAnchor, constant: 2),
+            presetSearchField.leadingAnchor.constraint(equalTo: presetContent.leadingAnchor),
+            presetSearchField.trailingAnchor.constraint(equalTo: presetContent.trailingAnchor),
+            presetPopup.topAnchor.constraint(equalTo: presetSearchField.bottomAnchor, constant: 4),
+            presetPopup.leadingAnchor.constraint(equalTo: presetContent.leadingAnchor),
+            presetPopup.trailingAnchor.constraint(equalTo: presetContent.trailingAnchor),
+            presetSummaryLabel.topAnchor.constraint(equalTo: presetPopup.bottomAnchor, constant: 4),
+            presetSummaryLabel.leadingAnchor.constraint(equalTo: presetContent.leadingAnchor),
+            presetSummaryLabel.trailingAnchor.constraint(equalTo: presetContent.trailingAnchor),
+            presetButtons.topAnchor.constraint(equalTo: presetSummaryLabel.bottomAnchor, constant: 4),
+            presetButtons.leadingAnchor.constraint(equalTo: presetContent.leadingAnchor),
+            presetButtons.trailingAnchor.constraint(equalTo: presetContent.trailingAnchor),
+            presetButtons.bottomAnchor.constraint(equalTo: presetContent.bottomAnchor, constant: -2),
+        ])
+
+        // Command history expander (always visible, initially collapsed).
+        configureExpanderHeader(historyHeaderButton, title: L10n.t("Main.History.Title") == "Main.History.Title" ? "Command history" : L10n.t("Main.History.Title"), expanded: false)
+        historyContent.translatesAutoresizingMaskIntoConstraints = false
+        historyContent.isHidden = true
+        configureTable(historyTable, rowHeight: 20)
+        historyTable.headerView = nil
+        let historyColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("history"))
+        historyColumn.width = 280
+        historyTable.addTableColumn(historyColumn)
+        let historyScroll = makeScrollView(for: historyTable)
+        restoreHistoryButton.title = L10n.t("Main.History.Restore") == "Main.History.Restore" ? "Restore selected state" : L10n.t("Main.History.Restore")
+        restoreHistoryButton.bezelStyle = .rounded
+        restoreHistoryButton.controlSize = .small
+        restoreHistoryButton.font = NSFont.systemFont(ofSize: 11)
+        restoreHistoryButton.target = self
+        restoreHistoryButton.action = #selector(restoreHistory(_:))
+        restoreHistoryButton.translatesAutoresizingMaskIntoConstraints = false
+        historyContent.addSubview(historyScroll)
+        historyContent.addSubview(restoreHistoryButton)
+        NSLayoutConstraint.activate([
+            historyScroll.topAnchor.constraint(equalTo: historyContent.topAnchor, constant: 2),
+            historyScroll.leadingAnchor.constraint(equalTo: historyContent.leadingAnchor),
+            historyScroll.trailingAnchor.constraint(equalTo: historyContent.trailingAnchor),
+            historyScroll.heightAnchor.constraint(equalToConstant: 92),
+            restoreHistoryButton.topAnchor.constraint(equalTo: historyScroll.bottomAnchor, constant: 4),
+            restoreHistoryButton.trailingAnchor.constraint(equalTo: historyContent.trailingAnchor),
+            restoreHistoryButton.bottomAnchor.constraint(equalTo: historyContent.bottomAnchor, constant: -2),
+        ])
+
+        // Feature grid: Type | ID | Hidden.
+        configureTable(featuresTable, rowHeight: 22)
+        featuresTable.allowsMultipleSelection = true
+        let typeColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("type"))
+        typeColumn.title = L10n.t("Main.Features.GeometryType") == "Main.Features.GeometryType" ? "Type" : L10n.t("Main.Features.GeometryType")
+        typeColumn.width = 76
+        typeColumn.minWidth = 60
+        let idColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("id"))
+        idColumn.title = L10n.t("Main.Features.Id") == "Main.Features.Id" ? "ID" : L10n.t("Main.Features.Id")
+        idColumn.width = 150
+        let hiddenColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("hidden"))
+        hiddenColumn.title = L10n.t("Main.Features.Hidden") == "Main.Features.Hidden" ? "Hidden" : L10n.t("Main.Features.Hidden")
+        hiddenColumn.width = 50
+        hiddenColumn.minWidth = 46
+        featuresTable.addTableColumn(typeColumn)
+        featuresTable.addTableColumn(idColumn)
+        featuresTable.addTableColumn(hiddenColumn)
+        featuresTable.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        let featuresScroll = makeScrollView(for: featuresTable)
+
+        let topStack = NSStackView(views: [header, searchRow, presetHeaderButton, presetContent, historyHeaderButton, historyContent])
+        topStack.orientation = .vertical
+        topStack.alignment = .leading
+        topStack.spacing = 4
+        topStack.detachesHiddenViews = true
+        topStack.translatesAutoresizingMaskIntoConstraints = false
+        featuresCard.addSubview(topStack)
+        featuresCard.addSubview(featuresScroll)
+        NSLayoutConstraint.activate([
+            topStack.topAnchor.constraint(equalTo: featuresCard.topAnchor, constant: 6),
+            topStack.leadingAnchor.constraint(equalTo: featuresCard.leadingAnchor, constant: 8),
+            topStack.trailingAnchor.constraint(equalTo: featuresCard.trailingAnchor, constant: -8),
+            header.widthAnchor.constraint(equalTo: topStack.widthAnchor),
+            searchRow.widthAnchor.constraint(equalTo: topStack.widthAnchor),
+            presetHeaderButton.widthAnchor.constraint(equalTo: topStack.widthAnchor),
+            presetContent.widthAnchor.constraint(equalTo: topStack.widthAnchor),
+            historyHeaderButton.widthAnchor.constraint(equalTo: topStack.widthAnchor),
+            historyContent.widthAnchor.constraint(equalTo: topStack.widthAnchor),
+            featuresScroll.topAnchor.constraint(equalTo: topStack.bottomAnchor, constant: 4),
+            featuresScroll.leadingAnchor.constraint(equalTo: featuresCard.leadingAnchor, constant: 4),
+            featuresScroll.trailingAnchor.constraint(equalTo: featuresCard.trailingAnchor, constant: -4),
+            featuresScroll.bottomAnchor.constraint(equalTo: featuresCard.bottomAnchor, constant: -4),
+            featuresScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 70),
+        ])
     }
 
-    private func configureTable(_ table: NSTableView) {
+    private func configureExpanderHeader(_ button: NSButton, title: String, expanded: Bool) {
+        button.isBordered = false
+        button.title = title
+        button.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        button.alignment = .left
+        button.image = LucideIcon.image(expanded ? "chevron-down" : "chevron-right", size: 12)
+        button.imagePosition = .imageLeading
+        button.target = self
+        button.action = #selector(toggleExpander(_:))
+        button.translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    // MARK: - Generic table plumbing
+
+    private func configureTable(_ table: NSTableView, rowHeight: CGFloat) {
         table.dataSource = self
         table.delegate = self
         table.usesAlternatingRowBackgroundColors = false
         table.backgroundColor = ThemeUI.surface
         table.gridStyleMask = []
-        table.intercellSpacing = NSSize(width: 4, height: 2)
+        table.intercellSpacing = NSSize(width: 2, height: 0)
+        table.rowHeight = rowHeight
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.translatesAutoresizingMaskIntoConstraints = false
     }
@@ -229,7 +514,26 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         return scroll
     }
 
-    // MARK: Reload
+    private func makeTextCell(_ table: NSTableView, identifier: NSUserInterfaceItemIdentifier, font: NSFont, color: NSColor = ThemeUI.text) -> NSTableCellView {
+        if let reused = table.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView { return reused }
+        let cell = NSTableCellView()
+        cell.identifier = identifier
+        let field = NSTextField(labelWithString: "")
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.lineBreakMode = .byTruncatingTail
+        field.font = font
+        field.textColor = color
+        cell.addSubview(field)
+        cell.textField = field
+        NSLayoutConstraint.activate([
+            field.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
+            field.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -2),
+            field.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+        ])
+        return cell
+    }
+
+    // MARK: - Reload
 
     func reloadLayers() {
         isReloadingLayers = true
@@ -239,15 +543,29 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let primary = settings.getActiveLayer()
         if let primary = primary, let row = layerRows.firstIndex(where: { $0 === primary }) {
             layersTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            opacitySlider.doubleValue = primary.opacity
-        } else if layerRows.isEmpty {
-            layersTable.deselectAll(nil)
-            opacitySlider.doubleValue = 1
+            updateLayerOptions(for: primary)
         } else {
-            opacitySlider.doubleValue = 1
+            layersTable.deselectAll(nil)
+            updateLayerOptions(for: nil)
         }
-        let rasterCount = layerRows.filter { $0.kind == .raster }.count
-        layersSummary.stringValue = "\(rasterCount) imagery · \(layerRows.count - rasterCount) data"
+        let source = settings.getActiveSource()
+        zoomLimitLabel.stringValue = "Map 0-\(settings.mapMaxZoom) / imagery 0-\(source.imageMaxZoom)"
+    }
+
+    private func updateLayerOptions(for layer: MapImageLayer?) {
+        let enabled = layer != nil
+        showLayerCheckbox.isEnabled = enabled
+        opacitySlider.isEnabled = enabled
+        showLayerCheckbox.state = (layer?.isVisible ?? true) ? .on : .off
+        let percent = Int(round((layer?.opacity ?? 1.0) * 100))
+        opacitySlider.doubleValue = Double(percent)
+        opacityPercentLabel.stringValue = "\(percent)%"
+    }
+
+    private var selectedLayer: MapImageLayer? {
+        let row = layersTable.selectedRow
+        guard row >= 0 && row < layerRows.count else { return nil }
+        return layerRows[row]
     }
 
     func reloadFeatures() {
@@ -257,7 +575,10 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
             featureRows = all
         } else {
             featureRows = all.filter { feature in
-                if let label = MapFeatureLabeler.label(for: feature), label.lowercased().contains(query) { return true }
+                let geometryName = geometryTypeName(feature.geometryType).lowercased()
+                if geometryName.contains(query) { return true }
+                if feature.id.lowercased().contains(query) { return true }
+                if let osmId = feature.osm.map({ "\($0.id)" }), osmId.contains(query) { return true }
                 for (k, v) in feature.attributes where k.lowercased().contains(query) || v.lowercased().contains(query) { return true }
                 return false
             }
@@ -268,42 +589,98 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         for (row, feature) in featureRows.enumerated() where feature.isSelected { indexes.insert(row) }
         featuresTable.selectRowIndexes(indexes, byExtendingSelection: false)
         isSyncingSelection = false
+        clearSearchButton.isEnabled = !query.isEmpty
         let selectedCount = session.selectedFeatures.count
-        let total = all.count
-        featuresSummary.stringValue = selectedCount > 0
-            ? "\(total) features · \(selectedCount) selected"
-            : "\(total) features · \(featureRows.count) shown"
+        featureCountLabel.stringValue = selectedCount > 0 ? "\(all.count) · \(selectedCount) selected" : "\(all.count)"
+        reloadPresets()
+        reloadHistory()
     }
 
     func reloadTags() {
         let selected = session.selectedFeatures
-        applyTagButton.isEnabled = selected.count == 1
-        deleteTagButton.isEnabled = selected.count == 1 && tagsTable.selectedRow >= 0
+        addTagButton.isEnabled = selected.count == 1
         keyField.isEnabled = selected.count == 1
         valueField.isEnabled = selected.count == 1
-        guard selected.count == 1 else {
+        switch selected.count {
+        case 0:
+            tagSummaryLabel.stringValue = L10n.t("Main.Tags.NoSelection") == "Main.Tags.NoSelection" ? "No selection" : L10n.t("Main.Tags.NoSelection")
             tagRows = []
-            tagsTable.reloadData()
-            tagsSummary.stringValue = selected.isEmpty ? "No selection" : "\(selected.count) features selected"
-            return
+        case 1:
+            let feature = selected[0]
+            let label = MapFeatureLabeler.label(for: feature).map { " — \($0)" } ?? ""
+            let osm = feature.osm.map { " #\($0.id)" } ?? ""
+            tagSummaryLabel.stringValue = "\(geometryTypeName(feature.geometryType))\(osm)\(label)"
+            tagRows = feature.attributes.keys.sorted().map { ($0, feature.attributes[$0] ?? "") }
+        default:
+            tagSummaryLabel.stringValue = "\(selected.count) features selected"
+            tagRows = []
         }
-        let feature = selected[0]
-        tagRows = feature.attributes.keys.sorted().map { ($0, feature.attributes[$0] ?? "") }
         tagsTable.reloadData()
-        tagsSummary.stringValue = "\(tagRows.count) tags"
-        if tagsTable.selectedRow >= 0 && tagsTable.selectedRow < tagRows.count {
-            deleteTagButton.isEnabled = true
+    }
+
+    private func geometryTypeName(_ type: MapGeometryType) -> String {
+        switch type {
+        case .point: return "Point"
+        case .lineString: return "LineString"
+        case .polygon: return "Polygon"
         }
+    }
+
+    private func reloadPresets() {
+        let selectedCount = session.selectedFeatures.count
+        presetHeaderButton.isHidden = selectedCount == 0
+        presetContent.isHidden = !(selectedCount > 0 && isPresetExpanded)
+        guard selectedCount > 0 else { return }
+        catalog.loadIfNeeded()
+        let query = presetSearchField.stringValue
+        presetMatches = catalog.search(query, limit: 60)
+        let previousId = (presetPopup.selectedItem?.representedObject as? String)
+        presetPopup.removeAllItems()
+        for preset in presetMatches {
+            presetPopup.addItem(withTitle: "\(preset.displayName)  —  \(catalog.groupPath(for: preset))")
+            presetPopup.lastItem?.representedObject = preset.id
+        }
+        if presetMatches.isEmpty {
+            presetPopup.addItem(withTitle: L10n.t("Main.Presets.NoMatches") == "Main.Presets.NoMatches" ? "No matching presets" : L10n.t("Main.Presets.NoMatches"))
+            presetPopup.isEnabled = false
+            presetSummaryLabel.stringValue = ""
+            applyPresetButton.isEnabled = false
+            pinPresetButton.isEnabled = false
+        } else {
+            presetPopup.isEnabled = true
+            if let previousId = previousId, let index = presetMatches.firstIndex(where: { $0.id == previousId }) {
+                presetPopup.selectItem(at: index)
+            } else {
+                presetPopup.selectItem(at: 0)
+            }
+            updatePresetSummary()
+        }
+    }
+
+    private func updatePresetSummary() {
+        let index = presetPopup.indexOfSelectedItem
+        guard index >= 0, index < presetMatches.count else { return }
+        let preset = presetMatches[index]
+        let tags = preset.tags.keys.sorted().map { "\($0)=\(preset.tags[$0] ?? "")" }.joined(separator: "  ")
+        presetSummaryLabel.stringValue = tags.isEmpty ? (L10n.t("Main.Presets.NoFixedTags") == "Main.Presets.NoFixedTags" ? "(No fixed tags)" : L10n.t("Main.Presets.NoFixedTags")) : tags
+        applyPresetButton.isEnabled = true
+        pinPresetButton.isEnabled = false
+    }
+
+    private func reloadHistory() {
+        historyRows = session.commandStack.historyEntries
+        historyTable.reloadData()
+        restoreHistoryButton.isEnabled = !historyRows.isEmpty
     }
 
     /// Full refresh after an external (canvas/menu) selection or document change.
     func refreshAll() {
         reloadLayers()
-        reloadFeatures()
         reloadTags()
+        reloadFeatures()
     }
 
-    // MARK: Actions
+    // MARK: - Layers actions
 
     @objc private func showAddImageryMenu(_ sender: NSButton) {
         let menu = NSMenu()
@@ -325,15 +702,18 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         guard sources.indices.contains(sender.tag) else { return }
         let layer = MapImageLayer.fromSource(sources[sender.tag])
         layer.isPrimary = false
-        settings.imageLayers.append(layer)
+        // Index 0 renders on top; append below the existing stack like the original list does.
+        settings.imageLayers.insert(layer, at: min(1, settings.imageLayers.count))
         onLayersChanged?()
         reloadLayers()
     }
 
+    @objc private func openSettings(_ sender: Any?) {
+        onOpenSettings?()
+    }
+
     @objc private func removeLayer(_ sender: Any?) {
-        let row = layersTable.selectedRow
-        guard row >= 0 && row < layerRows.count else { return }
-        let layer = layerRows[row]
+        guard let layer = selectedLayer else { return }
         if layer.kind == .data {
             onStatus?("The data layer cannot be removed; use File > New to start a new map.")
             return
@@ -347,139 +727,35 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         reloadLayers()
     }
 
-    @objc private func rotateOrder(_ sender: Any?) {
-        if AppSettingsService.rotateRasterLayerOrder(settings) {
-            onLayersChanged?()
-            reloadLayers()
-        }
-    }
-
-    @objc private func opacityChanged(_ sender: NSSlider) {
-        let row = layersTable.selectedRow
+    @objc private func toggleLayerVisibility(_ sender: NSButton) {
+        let row = layersTable.row(for: sender)
         guard row >= 0 && row < layerRows.count else { return }
         let layer = layerRows[row]
-        layer.opacity = sender.doubleValue
-        // Apply to the active document layer too when this is the data layer.
+        layer.isVisible.toggle()
         if layer.kind == .data {
-            for dataLayer in session.document.dataLayers { dataLayer.opacity = sender.doubleValue }
+            for dataLayer in session.document.dataLayers { dataLayer.isVisible = layer.isVisible }
         }
         onLayersChanged?()
+        reloadLayers()
     }
 
-    @objc private func searchChanged(_ sender: Any?) {
-        reloadFeatures()
-    }
-
-    func controlTextDidChange(_ obj: Notification) {
-        if let field = obj.object as? NSSearchField, field === searchField {
-            reloadFeatures()
-        }
-    }
-
-    // MARK: Table data source / delegate
-
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        if tableView === layersTable { return layerRows.count }
-        if tableView === featuresTable { return featureRows.count }
-        return tagRows.count
-    }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        if tableView === layersTable {
-            if tableColumn?.identifier.rawValue == "visible" {
-                let identifier = NSUserInterfaceItemIdentifier("check")
-                let button: NSButton
-                if let reused = tableView.makeView(withIdentifier: identifier, owner: self) as? NSButton {
-                    button = reused
-                } else {
-                    button = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleLayerVisibility(_:)))
-                    button.identifier = identifier
-                    button.translatesAutoresizingMaskIntoConstraints = false
-                }
-                button.state = layerRows[row].isVisible ? .on : .off
-                button.tag = row
-                return button
-            }
-            let identifier = NSUserInterfaceItemIdentifier("layerName")
-            let cell: NSTableCellView
-            if let reused = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView {
-                cell = reused
-            } else {
-                cell = makeTextCell(identifier: identifier)
-            }
-            let layer = layerRows[row]
-            let prefix = layer.kind == .data ? "▦ " : (layer.isReferenceImage ? "▣ " : "▤ ")
-            cell.textField?.stringValue = prefix + (layer.name.isEmpty ? layer.sourceName : layer.name)
-            cell.textField?.font = NSFont.systemFont(ofSize: 11, weight: layer.isPrimary ? .semibold : .regular)
-            cell.textField?.textColor = layer.isVisible ? ThemeUI.text : ThemeUI.mutedText
-            return cell
-        }
-        if tableView === featuresTable {
-            let identifier = NSUserInterfaceItemIdentifier("featureCell")
-            let cell: NSTableCellView
-            if let reused = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView {
-                cell = reused
-            } else {
-                cell = makeTextCell(identifier: identifier)
-            }
-            let feature = featureRows[row]
-            cell.textField?.stringValue = featureSummary(feature)
-            cell.textField?.font = NSFont.systemFont(ofSize: 11)
-            cell.textField?.textColor = feature.isHidden ? ThemeUI.mutedText : ThemeUI.text
-            return cell
-        }
-        // Tags
-        let identifier = NSUserInterfaceItemIdentifier("tagCell")
-        let cell: NSTableCellView
-        if let reused = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView {
-            cell = reused
-        } else {
-            cell = makeTextCell(identifier: identifier)
-        }
-        let tag = tagRows[row]
-        cell.textField?.stringValue = tableColumn?.identifier.rawValue == "key" ? tag.key : tag.value
-        cell.textField?.font = NSFont.systemFont(ofSize: 11, weight: tableColumn?.identifier.rawValue == "key" ? .medium : .regular)
-        cell.textField?.textColor = ThemeUI.text
-        return cell
-    }
-
-    private func makeTextCell(identifier: NSUserInterfaceItemIdentifier) -> NSTableCellView {
-        let cell = NSTableCellView()
-        cell.identifier = identifier
-        let field = NSTextField(labelWithString: "")
-        field.translatesAutoresizingMaskIntoConstraints = false
-        field.lineBreakMode = .byTruncatingTail
-        field.font = NSFont.systemFont(ofSize: 11)
-        field.textColor = ThemeUI.text
-        cell.addSubview(field)
-        cell.textField = field
-        NSLayoutConstraint.activate([
-            field.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
-            field.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -2),
-            field.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-        ])
-        return cell
-    }
-
-    private func featureSummary(_ feature: MapFeature) -> String {
-        let type: String
-        switch feature.geometryType {
-        case .point: type = "•"
-        case .lineString: type = "╱"
-        case .polygon: type = "▱"
-        }
-        let label = MapFeatureLabeler.label(for: feature)
-        let index = feature.osm.map { " #\($0.id)" } ?? ""
-        var text = "\(type) \(label ?? "feature")\(index)"
-        if feature.isHidden { text += " (hidden)" }
-        if feature.attributes.isEmpty && label == nil { text += "  [no tags]" }
-        return text
-    }
-
-    @objc private func toggleLayerVisibility(_ sender: NSButton) {
-        let row = sender.tag
+    @objc private func primaryLayerClicked(_ sender: NSButton) {
+        let row = layersTable.row(for: sender)
         guard row >= 0 && row < layerRows.count else { return }
         let layer = layerRows[row]
+        for (index, candidate) in settings.imageLayers.enumerated() {
+            candidate.isPrimary = (index == row)
+        }
+        settings.activeLayerId = layer.id
+        if layer.kind != .data, let source = settings.getSourceForLayer(layer) {
+            settings.activeSourceName = source.name
+        }
+        onLayersChanged?()
+        reloadLayers()
+    }
+
+    @objc private func showLayerCheckChanged(_ sender: NSButton) {
+        guard let layer = selectedLayer else { return }
         layer.isVisible = sender.state == .on
         if layer.kind == .data {
             for dataLayer in session.document.dataLayers { dataLayer.isVisible = layer.isVisible }
@@ -488,14 +764,298 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
         reloadLayers()
     }
 
+    @objc private func opacityChanged(_ sender: NSSlider) {
+        guard let layer = selectedLayer else { return }
+        let percent = Int(round(sender.doubleValue))
+        layer.opacity = Double(percent) / 100.0
+        if layer.kind == .data {
+            for dataLayer in session.document.dataLayers { dataLayer.opacity = layer.opacity }
+        }
+        opacityPercentLabel.stringValue = "\(percent)%"
+        onLayersChanged?()
+    }
+
+    // MARK: - Tag actions
+
+    @objc private func deleteTagAtRow(_ sender: NSButton) {
+        let row = tagsTable.row(for: sender)
+        guard row >= 0 && row < tagRows.count, let feature = singleSelectedFeature else { return }
+        var attributes = feature.attributes
+        attributes.removeValue(forKey: tagRows[row].key)
+        session.setAttributes(attributes, for: feature)
+    }
+
+    private var singleSelectedFeature: MapFeature? {
+        let selected = session.selectedFeatures
+        return selected.count == 1 ? selected[0] : nil
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField else { return }
+        if field === keyField || field === valueField {
+            field.stringValue = field.stringValue // commit
+            return
+        }
+        if field.identifier?.rawValue == "tagKey" || field.identifier?.rawValue == "tagValue" {
+            commitTagEdit(field)
+            return
+        }
+        if field === presetSearchField {
+            reloadPresets()
+        }
+    }
+
+    private func commitTagEdit(_ field: NSTextField) {
+        let row = field.tag
+        guard row >= 0 && row < tagRows.count, let feature = singleSelectedFeature else { return }
+        let original = tagRows[row]
+        var attributes = feature.attributes
+        if field.identifier?.rawValue == "tagKey" {
+            let newKey = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !newKey.isEmpty, newKey != original.key else { return }
+            attributes.removeValue(forKey: original.key)
+            attributes[newKey] = original.value
+        } else {
+            let newValue = field.stringValue
+            guard newValue != original.value else { return }
+            attributes[original.key] = newValue
+        }
+        session.setAttributes(attributes, for: feature)
+    }
+
+    @objc private func applyTag(_ sender: Any?) {
+        guard let feature = singleSelectedFeature else { return }
+        let key = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = valueField.stringValue
+        guard !key.isEmpty else {
+            onStatus?("Enter a tag key")
+            return
+        }
+        var attributes = feature.attributes
+        attributes[key] = value
+        session.setAttributes(attributes, for: feature)
+        keyField.stringValue = ""
+        valueField.stringValue = ""
+    }
+
+    // MARK: - Features / presets / history actions
+
+    @objc private func openPresetBrowser(_ sender: Any?) {
+        onOpenPresetBrowser?()
+    }
+
+    @objc private func searchChanged(_ sender: Any?) {
+        reloadFeatures()
+    }
+
+    @objc private func clearSearch(_ sender: Any?) {
+        searchField.stringValue = ""
+        reloadFeatures()
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField else { return }
+        if field === searchField {
+            reloadFeatures()
+        } else if field === presetSearchField {
+            reloadPresets()
+        }
+    }
+
+    /// Focuses the feature search box (Ctrl/⌘+F).
+    func focusFeatureSearch() {
+        searchField.window?.makeFirstResponder(searchField)
+    }
+
+    /// Focuses the tag editor key field for the single selected feature (Ctrl/⌘+T).
+    func focusTagEditor() {
+        guard singleSelectedFeature != nil else {
+            onStatus?("Select a single feature to edit its tags")
+            return
+        }
+        keyField.window?.makeFirstResponder(keyField)
+    }
+
+    @objc private func toggleExpander(_ sender: NSButton) {
+        if sender === presetHeaderButton {
+            isPresetExpanded.toggle()
+            configureExpanderHeader(presetHeaderButton, title: L10n.t("Main.Presets.Title") == "Main.Presets.Title" ? "Tag presets" : L10n.t("Main.Presets.Title"), expanded: isPresetExpanded)
+            reloadPresets()
+        } else if sender === historyHeaderButton {
+            isHistoryExpanded.toggle()
+            configureExpanderHeader(historyHeaderButton, title: L10n.t("Main.History.Title") == "Main.History.Title" ? "Command history" : L10n.t("Main.History.Title"), expanded: isHistoryExpanded)
+            historyContent.isHidden = !isHistoryExpanded
+            reloadHistory()
+        }
+    }
+
+    @objc private func presetSelectionChanged(_ sender: Any?) {
+        updatePresetSummary()
+    }
+
+    @objc private func applySelectedPreset(_ sender: Any?) {
+        let index = presetPopup.indexOfSelectedItem
+        guard index >= 0, index < presetMatches.count else { return }
+        let preset = presetMatches[index]
+        let features = session.selectedFeatures
+        guard !features.isEmpty else { return }
+        for feature in features {
+            let merged = TagPresetCatalog.apply(preset, to: feature.attributes)
+            session.setAttributes(merged, for: feature)
+        }
+        onStatus?("Applied '\(preset.displayName)' to \(features.count) feature(s)")
+    }
+
+    @objc private func restoreHistory(_ sender: Any?) {
+        let row = historyTable.selectedRow
+        guard row >= 0 && row < historyRows.count else { return }
+        // Number of applied entries after restoring this history row.
+        let target = historyRows[0...row].filter { $0.isApplied }.count
+        session.commandStack.restoreHistory(appliedCount: target, in: session.document)
+        session.notifySelectionChangedPublic()
+        onStatus?("Restored history state")
+    }
+
+    // MARK: - Table data source / delegate
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        if tableView === layersTable { return layerRows.count }
+        if tableView === featuresTable { return featureRows.count }
+        if tableView === tagsTable { return tagRows.count }
+        return historyRows.count
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        if tableView === layersTable {
+            return layerCell(row: row)
+        }
+        if tableView === historyTable {
+            let identifier = NSUserInterfaceItemIdentifier("historyCell")
+            let cell = makeTextCell(tableView, identifier: identifier, font: NSFont.systemFont(ofSize: 11))
+            let entry = historyRows[row]
+            cell.textField?.stringValue = (entry.isApplied ? "☑  " : "☐  ") + entry.title
+            cell.textField?.textColor = entry.isApplied ? ThemeUI.text : ThemeUI.mutedText
+            return cell
+        }
+        if tableView === featuresTable {
+            let column = tableColumn?.identifier.rawValue ?? ""
+            let feature = featureRows[row]
+            let identifier = NSUserInterfaceItemIdentifier("feat-" + column)
+            if column == "hidden" {
+                let cell: NSTableCellView
+                if let reused = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView {
+                    cell = reused
+                } else {
+                    cell = NSTableCellView()
+                    cell.identifier = identifier
+                    let button = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+                    button.isEnabled = false
+                    button.translatesAutoresizingMaskIntoConstraints = false
+                    cell.addSubview(button)
+                    NSLayoutConstraint.activate([button.centerXAnchor.constraint(equalTo: cell.centerXAnchor), button.centerYAnchor.constraint(equalTo: cell.centerYAnchor)])
+                }
+                (cell.subviews.first as? NSButton)?.state = feature.isHidden ? .on : .off
+                return cell
+            }
+            let cell = makeTextCell(tableView, identifier: identifier, font: NSFont.systemFont(ofSize: 11))
+            if column == "type" {
+                cell.textField?.stringValue = geometryTypeName(feature.geometryType)
+            } else {
+                cell.textField?.stringValue = feature.id
+            }
+            cell.textField?.textColor = feature.isHidden ? ThemeUI.mutedText : ThemeUI.text
+            return cell
+        }
+        // Tags table: editable key / value + delete button.
+        let column = tableColumn?.identifier.rawValue ?? ""
+        let tag = tagRows[row]
+        if column == "delete" {
+            let identifier = NSUserInterfaceItemIdentifier("tagDelete")
+            if let reused = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView { return reused }
+            let cell = NSTableCellView()
+            cell.identifier = identifier
+            let button = NSButton()
+            button.isBordered = false
+            button.image = LucideIcon.image("trash-2", size: 13)
+            button.imagePosition = .imageOnly
+            button.target = self
+            button.action = #selector(deleteTagAtRow(_:))
+            button.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(button)
+            NSLayoutConstraint.activate([button.centerXAnchor.constraint(equalTo: cell.centerXAnchor), button.centerYAnchor.constraint(equalTo: cell.centerYAnchor)])
+            return cell
+        }
+        let identifier = NSUserInterfaceItemIdentifier("tagField-" + column)
+        let cell: NSTableCellView
+        let field: NSTextField
+        if let reused = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView, let existing = reused.textField {
+            cell = reused
+            field = existing
+        } else {
+            cell = NSTableCellView()
+            cell.identifier = identifier
+            field = NSTextField()
+            field.isBordered = false
+            field.drawsBackground = false
+            field.isEditable = true
+            field.isSelectable = true
+            field.font = NSFont.systemFont(ofSize: 11, weight: column == "key" ? .medium : .regular)
+            field.textColor = ThemeUI.text
+            field.lineBreakMode = .byTruncatingTail
+            field.translatesAutoresizingMaskIntoConstraints = false
+            field.delegate = self
+            field.identifier = NSUserInterfaceItemIdentifier(column == "key" ? "tagKey" : "tagValue")
+            cell.addSubview(field)
+            cell.textField = field
+            NSLayoutConstraint.activate([
+                field.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
+                field.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -2),
+                field.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            ])
+        }
+        field.tag = row
+        field.stringValue = column == "key" ? tag.key : tag.value
+        field.isEnabled = singleSelectedFeature != nil
+        return cell
+    }
+
+    private func layerCell(row: Int) -> NSView {
+        let identifier = NSUserInterfaceItemIdentifier("layerCell")
+        let cell: LayerRowCell
+        if let reused = layersTable.makeView(withIdentifier: identifier, owner: self) as? LayerRowCell {
+            cell = reused
+        } else {
+            cell = LayerRowCell()
+            cell.identifier = identifier
+            cell.grip.image = LucideIcon.image("grip-vertical", size: 15)
+            cell.grip.toolTip = L10n.t("Main.Tooltip.DragSort") == "Main.Tooltip.DragSort" ? "Drag to reorder" : L10n.t("Main.Tooltip.DragSort")
+            cell.primary.setButtonType(.radio)
+            cell.primary.title = ""
+            cell.primary.target = self
+            cell.primary.action = #selector(primaryLayerClicked(_:))
+            cell.primary.toolTip = L10n.t("Main.Tooltip.PrimaryLayer") == "Main.Tooltip.PrimaryLayer" ? "Primary layer" : L10n.t("Main.Tooltip.PrimaryLayer")
+            cell.visibility.bezelStyle = .rounded
+            cell.visibility.controlSize = .small
+            cell.visibility.font = NSFont.systemFont(ofSize: 11)
+            cell.visibility.target = self
+            cell.visibility.action = #selector(toggleLayerVisibility(_:))
+        }
+        let layer = layerRows[row]
+        cell.grip.image = LucideIcon.image("grip-vertical", size: 15)
+        cell.primary.state = layer.isPrimary ? .on : .off
+        cell.visibility.title = layer.visibilityLabel
+        cell.name.stringValue = layer.name
+        cell.name.textColor = layer.isVisible ? ThemeUI.text : ThemeUI.mutedText
+        cell.kind.stringValue = layer.kindLabel
+        return cell
+    }
+
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard let table = notification.object as? NSTableView else { return }
         if table === layersTable {
             guard !isReloadingLayers else { return }
-            let row = layersTable.selectedRow
-            guard row >= 0 && row < layerRows.count else { return }
-            let layer = layerRows[row]
-            opacitySlider.doubleValue = layer.opacity
+            guard let layer = selectedLayer else { return }
+            updateLayerOptions(for: layer)
             // Selecting a layer makes it the primary active layer.
             for candidate in settings.imageLayers { candidate.isPrimary = (candidate === layer) }
             settings.activeLayerId = layer.id
@@ -512,48 +1072,48 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
             isSyncingSelection = false
             reloadTags()
             onSessionSelectionChanged?()
-        } else if table === tagsTable {
-            let row = tagsTable.selectedRow
-            if row >= 0 && row < tagRows.count {
-                keyField.stringValue = tagRows[row].key
-                valueField.stringValue = tagRows[row].value
-                deleteTagButton.isEnabled = true
-            } else {
-                deleteTagButton.isEnabled = false
-            }
         }
+    }
+}
+
+/// One row of the Layers list: grip, primary radio, visibility button, name and kind label.
+private final class LayerRowCell: NSTableCellView {
+    let grip = NSImageView()
+    let primary = NSButton()
+    let visibility = NSButton()
+    let name = NSTextField.label("", size: 12)
+    let kind = NSTextField.label("", size: 11, color: ThemeUI.mutedText)
+
+    init() {
+        super.init(frame: .zero)
+        for view in [grip, visibility, name, kind] as [NSView] { view.translatesAutoresizingMaskIntoConstraints = false }
+        primary.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(grip)
+        addSubview(primary)
+        addSubview(visibility)
+        addSubview(name)
+        addSubview(kind)
+        NSLayoutConstraint.activate([
+            grip.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            grip.centerYAnchor.constraint(equalTo: centerYAnchor),
+            grip.widthAnchor.constraint(equalToConstant: 16),
+            primary.leadingAnchor.constraint(equalTo: grip.trailingAnchor, constant: 2),
+            primary.centerYAnchor.constraint(equalTo: centerYAnchor),
+            primary.widthAnchor.constraint(equalToConstant: 16),
+            visibility.leadingAnchor.constraint(equalTo: primary.trailingAnchor, constant: 4),
+            visibility.centerYAnchor.constraint(equalTo: centerYAnchor),
+            visibility.widthAnchor.constraint(greaterThanOrEqualToConstant: 46),
+            name.leadingAnchor.constraint(equalTo: visibility.trailingAnchor, constant: 6),
+            name.centerYAnchor.constraint(equalTo: centerYAnchor),
+            kind.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            kind.centerYAnchor.constraint(equalTo: centerYAnchor),
+            kind.widthAnchor.constraint(lessThanOrEqualToConstant: 64),
+            name.trailingAnchor.constraint(lessThanOrEqualTo: kind.leadingAnchor, constant: -4),
+        ])
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        kind.setContentCompressionResistancePriority(.required, for: .horizontal)
+        kind.alignment = .right
     }
 
-    @objc private func applyTag(_ sender: Any?) {
-        guard let feature = session.selectedFeatures.first, session.selectedFeatures.count == 1 else { return }
-        let key = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let value = valueField.stringValue
-        guard !key.isEmpty else {
-            onStatus?("Enter a tag key")
-            return
-        }
-        var attributes = feature.attributes
-        attributes[key] = value
-        session.setAttributes(attributes, for: feature)
-        keyField.stringValue = ""
-        valueField.stringValue = ""
-    }
-
-    @objc private func deleteTag(_ sender: Any?) {
-        guard let feature = session.selectedFeatures.first, session.selectedFeatures.count == 1 else { return }
-        let row = tagsTable.selectedRow
-        let key: String
-        if row >= 0 && row < tagRows.count {
-            key = tagRows[row].key
-        } else if !keyField.stringValue.isEmpty {
-            key = keyField.stringValue
-        } else {
-            return
-        }
-        var attributes = feature.attributes
-        attributes.removeValue(forKey: key)
-        session.setAttributes(attributes, for: feature)
-        keyField.stringValue = ""
-        valueField.stringValue = ""
-    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 }

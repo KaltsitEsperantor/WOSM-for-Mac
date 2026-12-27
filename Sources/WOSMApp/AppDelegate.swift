@@ -53,6 +53,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let file = env["WOSM_OPEN_FILE"], !file.isEmpty {
                 mainWindowController.openFile(path: file)
             }
+            if env["WOSM_SELECT_FIRST"] == "1" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    self.mainWindowController.debugSelectFirstFeature()
+                }
+            }
             let delay = Double(env["WOSM_SNAPSHOT_DELAY"] ?? "5") ?? 5
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 if let window = self.mainWindowController.window, let view = window.contentView {

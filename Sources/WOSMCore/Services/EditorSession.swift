@@ -23,6 +23,30 @@ public final class EditCommandStack {
     public var undoTitle: String? { undoStack.last?.title }
     public var redoTitle: String? { redoStack.last?.title }
 
+    /// Chronological history rows for the command history panel: applied entries first
+    /// (oldest to newest), then the redoable entries (next to redo first).
+    public var historyEntries: [(title: String, isApplied: Bool)] {
+        undoStack.map { ($0.title, true) } + redoStack.reversed().map { ($0.title, false) }
+    }
+
+    /// Undoes or redoes until exactly `appliedCount` entries are applied.
+    @discardableResult
+    public func restoreHistory(appliedCount: Int, in document: MapDocument) -> Bool {
+        let target = min(max(appliedCount, 0), undoStack.count + redoStack.count)
+        while undoStack.count > target {
+            guard let command = undoStack.popLast() else { break }
+            command.undo(in: document)
+            redoStack.append(command)
+        }
+        while undoStack.count < target {
+            guard let command = redoStack.popLast() else { break }
+            command.execute(in: document)
+            undoStack.append(command)
+        }
+        onChange?()
+        return true
+    }
+
     @discardableResult
     public func execute(_ command: EditCommand, in document: MapDocument) -> Bool {
         command.execute(in: document)

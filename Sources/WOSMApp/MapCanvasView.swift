@@ -3,6 +3,7 @@ import CoreGraphics
 import WOSMCore
 
 enum EditorMode {
+    case pan
     case select
     case boxSelect
     case drawLine
@@ -12,8 +13,9 @@ enum EditorMode {
     case rotate
 }
 
-/// The map viewport: raster tiles, vector rendering, selection handles, draw previews and
-/// all pointer interactions (pan, zoom, select, box select, draw, move, rotate, vertex drag).
+/// The map viewport: staged raster tile rendering (previous layer kept as scaled fallback until
+/// the new set is usable), vector rendering with the original style/label/symbol rules, and all
+/// pointer interactions (pan, zoom, select, box select, draw, move, rotate, vertex drag).
 final class MapCanvasView: NSView {
     weak var controller: MainWindowController?
 
@@ -33,23 +35,54 @@ final class MapCanvasView: NSView {
     var mode: EditorMode = .select {
         didSet {
             if mode != .drawLine && mode != .drawArea && mode != .addPoint {
-                // Leaving a draw tool keeps no half-finished draft.
                 if session.isDrafting { session.cancelDraft() }
             }
+            window?.invalidateCursorRects(for: self)
             needsDisplay = true
         }
     }
 
     var onCursorGeo: ((GeoPoint?) -> Void)?
+
     /// Diagnostics counters (draw calls and tiles actually composited).
     private(set) var drawCallCount = 0
     private(set) var tilesDrawnCount = 0
     private(set) var vectorFeaturesDrawnCount = 0
 
-    // Tile caches (decoded images keyed by layer + z/x/y).
-    private var tileImages: [String: NSImage] = [:]
-    private var pendingTiles: Set<String> = []
-    private var failedTiles: [String: Date] = [:]
+    // MARK: Tile staging state
+
+    private struct TileKey: Hashable {
+        let z: Int
+        let x: Int
+        let y: Int
+    }
+
+    private final class TileLayerState {
+        let zoom: Int
+        let centerPixelX: Double
+        let centerPixelY: Double
+        let viewportWidth: Double
+        let viewportHeight: Double
+        let range: TileRange
+        var tiles: [TileKey: NSImage] = [:]
+        var requested: Set<TileKey> = []
+        var finished: Set<TileKey> = []
+        var didPrefetch = false
+
+        init(zoom: Int, centerPixelX: Double, centerPixelY: Double, viewportWidth: Double, viewportHeight: Double, range: TileRange) {
+            self.zoom = zoom
+            self.centerPixelX = centerPixelX
+            self.centerPixelY = centerPixelY
+            self.viewportWidth = viewportWidth
+            self.viewportHeight = viewportHeight
+            self.range = range
+        }
+    }
+
+    private var activeStates: [String: TileLayerState] = [:]
+    private var stagingStates: [String: TileLayerState] = [:]
+    private var outstandingPerLayer: [String: Int] = [:]
+    private var globalOutstanding = 0
     private var tileServices: [String: TileService] = [:]
 
     // Interaction state.
@@ -67,8 +100,15 @@ final class MapCanvasView: NSView {
     private var hoverFeature: MapFeature?
     private var hoverVertex: (feature: MapFeature, part: Int, index: Int)?
     private var currentMouse: CGPoint?
+    private var draftSnapKind: SnapKind = .none
     private var scrollAccumulator: CGFloat = 0
     private var trackingArea: NSTrackingArea?
+
+    private enum SnapKind: Equatable {
+        case none
+        case vertex
+        case segment
+    }
 
     init(session: EditorSession) {
         self.session = session
@@ -93,6 +133,18 @@ final class MapCanvasView: NSView {
         trackingArea = area
     }
 
+    override func resetCursorRects() {
+        let cursor: NSCursor
+        switch mode {
+        case .pan: cursor = .openHand
+        case .drawLine, .drawArea, .addPoint: cursor = .crosshair
+        case .move: cursor = .openHand
+        case .rotate: cursor = .closedHand
+        default: cursor = .arrow
+        }
+        addCursorRect(bounds, cursor: cursor)
+    }
+
     override func layout() {
         super.layout()
         needsDisplay = true
@@ -104,9 +156,9 @@ final class MapCanvasView: NSView {
         let key = id + "|" + signature
         if tileServices[key] !== service {
             tileServices[key] = service
-            // Drop cached images for that layer when the source changed.
-            for cacheKey in tileImages.keys where cacheKey.hasPrefix(id + "|") { tileImages.removeValue(forKey: cacheKey) }
-            needsDisplay = true
+            activeStates.removeValue(forKey: id)
+            stagingStates.removeValue(forKey: id)
+            invalidateTiles()
         }
     }
 
@@ -143,7 +195,6 @@ final class MapCanvasView: NSView {
     /// Zooms and centers so the geographic bounds fit the viewport.
     func fit(to geoBounds: GeoBounds) {
         guard geoBounds.isValid, bounds.width > 1, bounds.height > 1 else { return }
-        // Convert to display coordinates.
         let minDisplay = displayTransform.documentToDisplay(GeoPoint(longitude: geoBounds.minLongitude, latitude: geoBounds.minLatitude))
         let maxDisplay = displayTransform.documentToDisplay(GeoPoint(longitude: geoBounds.maxLongitude, latitude: geoBounds.maxLatitude))
         guard minDisplay.isValid, maxDisplay.isValid else { return }
@@ -186,17 +237,18 @@ final class MapCanvasView: NSView {
         return GeoBounds.from(points: points)
     }
 
-    /// Forces a redraw and drops cached tiles when the tile layer stack changes.
+    /// Drops in-flight bookkeeping and forces a redraw (viewport or layer stack changed).
     func invalidateTiles() {
-        pendingTiles.removeAll()
-        failedTiles.removeAll()
+        outstandingPerLayer.removeAll()
+        globalOutstanding = 0
         needsDisplay = true
     }
 
     func clearTileCaches() {
-        tileImages.removeAll()
-        pendingTiles.removeAll()
-        failedTiles.removeAll()
+        activeStates.removeAll()
+        stagingStates.removeAll()
+        outstandingPerLayer.removeAll()
+        globalOutstanding = 0
         needsDisplay = true
     }
 
@@ -239,66 +291,188 @@ final class MapCanvasView: NSView {
         drawVectorFeatures(in: context)
         drawDraft(in: context)
         drawBoxSelect(in: context)
+        drawAttribution(in: context)
         context.restoreGraphicsState()
     }
 
+    // MARK: Tile pipeline (staged, dual-buffer)
+
     private func drawTiles(in context: NSGraphicsContext) {
-        guard let layers = controller?.visibleRasterLayers(), !layers.isEmpty, bounds.width > 0, bounds.height > 0 else { return }
+        guard let controller = controller, bounds.width > 0, bounds.height > 0 else { return }
+        // Layer list order is top-to-bottom; draw bottom-to-top.
+        let layers = Array(controller.visibleRasterLayers().reversed())
         let w = Double(bounds.width)
         let h = Double(bounds.height)
         let center = centerPixel(atZoom: zoom)
-        let now = Date()
+        let dpr = Double(window?.backingScaleFactor ?? 1)
+        context.cgContext.interpolationQuality = .none
+
         for layer in layers where layer.isVisible && layer.opacity > 0 {
-            guard let service = controller?.tileService(for: layer), service.source.template != nil else { continue }
-            let tileZoom = min(zoom, service.source.imageMaxZoom)
-            guard tileZoom >= service.source.imageMinZoom, tileZoom >= 0 else { continue }
-            let scale = pow(2.0, Double(zoom - tileZoom))
-            let range = TileRenderLayout.getVisibleTileRange(
-                centerPixelX: center.x / scale, centerPixelY: center.y / scale,
-                viewportWidth: w / scale, viewportHeight: h / scale,
-                zoom: tileZoom, tileBuffer: 0)
-            if range.startX > range.endX || range.startY > range.endY { continue }
-            let requests = TileRenderLayout.enumerateRequestsByDistance(range, centerPixelX: center.x / scale, centerPixelY: center.y / scale)
-            var started = 0
-            for request in requests {
-                let cacheKey = "\(layer.id)|\(tileZoom)/\(request.x)/\(request.y)"
-                if let image = tileImages[cacheKey] {
-                    let placement = TileRenderLayout.getTilePlacement(
-                        tileX: request.x, tileY: request.y, tileZoom: tileZoom, renderZoom: zoom,
-                        centerPixelX: center.x, centerPixelY: center.y, viewportWidth: w, viewportHeight: h)
-                    let rect = NSRect(x: placement.left, y: placement.top, width: placement.width, height: placement.height)
-                    image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: CGFloat(layer.opacity), respectFlipped: true, hints: [.interpolation: NSImageInterpolation.low.rawValue])
-                    tilesDrawnCount += 1
-                    continue
+            guard let service = controller.tileService(for: layer), service.source.template != nil else { continue }
+            let source = service.source
+            let tileZoom = min(zoom, source.imageMaxZoom)
+            guard tileZoom >= source.imageMinZoom, tileZoom >= 0 else { continue }
+            let scaleT = pow(2.0, Double(zoom - tileZoom))
+            let sourceCenterX = center.x / scaleT
+            let sourceCenterY = center.y / scaleT
+            let sourceWidth = w / scaleT
+            let sourceHeight = h / scaleT
+            let range = TileRenderLayout.getVisibleTileRange(centerPixelX: sourceCenterX, centerPixelY: sourceCenterY, viewportWidth: sourceWidth, viewportHeight: sourceHeight, zoom: tileZoom, tileBuffer: 0)
+
+            let active = activeStates[layer.id]
+            let activeMatches = active != nil && active!.zoom == tileZoom
+                && abs(active!.centerPixelX - sourceCenterX) < 0.5 && abs(active!.centerPixelY - sourceCenterY) < 0.5
+                && abs(active!.viewportWidth - w) < 1.0 && abs(active!.viewportHeight - h) < 1.0
+
+            if !activeMatches {
+                // Target viewport differs from the active layer set: stage a fresh set.
+                var staging = stagingStates[layer.id]
+                if staging == nil || staging!.zoom != tileZoom
+                    || abs(staging!.centerPixelX - sourceCenterX) > 0.5 || abs(staging!.centerPixelY - sourceCenterY) > 0.5
+                    || abs(staging!.viewportWidth - w) > 1.0 || abs(staging!.viewportHeight - h) > 1.0 {
+                    staging = TileLayerState(zoom: tileZoom, centerPixelX: sourceCenterX, centerPixelY: sourceCenterY, viewportWidth: w, viewportHeight: h, range: range)
+                    stagingStates[layer.id] = staging
                 }
-                if pendingTiles.contains(cacheKey) { continue }
-                if let failedAt = failedTiles[cacheKey], now.timeIntervalSince(failedAt) < 10 { continue }
-                // Limit simultaneous requests per layer per draw pass.
-                if started >= 12 { continue }
-                started += 1
-                pendingTiles.insert(cacheKey)
-                service.loadImage(z: tileZoom, x: request.x, y: request.y) { [weak self] image, _ in
-                    guard let self = self else { return }
-                    self.pendingTiles.remove(cacheKey)
-                    if let image = image {
-                        self.tileImages[cacheKey] = NSImage(cgImage: image, size: NSSize(width: 256, height: 256))
-                        self.failedTiles.removeValue(forKey: cacheKey)
-                        self.evictTileImagesIfNeeded()
-                    } else {
-                        self.failedTiles[cacheKey] = Date()
+                if let staging = staging {
+                    issueRequests(for: staging, layer: layer, service: service)
+                    if isUsable(staging, w: w, h: h) {
+                        // Promote: the staged set replaces the previous active layer.
+                        activeStates[layer.id] = staging
+                        stagingStates.removeValue(forKey: layer.id)
+                        prefetchIfNeeded(after: staging, layer: layer, service: service)
                     }
-                    self.needsDisplay = true
                 }
+            }
+
+            // Draw the active layer set (scaled live while a new zoom level loads). When there
+            // is no active set yet (first load), the staging tiles draw progressively.
+            if let state = activeStates[layer.id] ?? stagingStates[layer.id] {
+                drawTileState(state, opacity: layer.opacity, currentCenter: center, dpr: dpr)
             }
         }
     }
 
-    private func evictTileImagesIfNeeded() {
-        if tileImages.count > 900 {
-            // Keep the most recent layer's tiles; simplest bounded reset.
-            tileImages.removeAll(keepingCapacity: true)
+    private func drawTileState(_ state: TileLayerState, opacity: Double, currentCenter: (x: Double, y: Double), dpr: Double) {
+        guard !state.tiles.isEmpty else { return }
+        let w = Double(bounds.width)
+        let h = Double(bounds.height)
+        for (key, image) in state.tiles {
+            // Tiles from parent-tile fallback carry their own (smaller) zoom level.
+            let tileScale = pow(2.0, Double(zoom - key.z))
+            let tileSize = 256.0 * tileScale
+            let rawLeft = Double(key.x) * tileSize - currentCenter.x + w / 2.0
+            let rawTop = Double(key.y) * tileSize - currentCenter.y + h / 2.0
+            if rawLeft + tileSize < -0.5 || rawLeft > w + 0.5 || rawTop + tileSize < -0.5 || rawTop > h + 0.5 { continue }
+            let left = TileRenderLayout.snapToDevicePixel(rawLeft, dpiScale: dpr)
+            let top = TileRenderLayout.snapToDevicePixel(rawTop, dpiScale: dpr)
+            let right = TileRenderLayout.snapToDevicePixel(rawLeft + tileSize, dpiScale: dpr)
+            let bottom = TileRenderLayout.snapToDevicePixel(rawTop + tileSize, dpiScale: dpr)
+            let rect = NSRect(x: left, y: top, width: max(1, right - left + 0.5), height: max(1, bottom - top + 0.45))
+            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: CGFloat(opacity), respectFlipped: true, hints: [.interpolation: NSImageInterpolation.none.rawValue])
+            tilesDrawnCount += 1
         }
     }
+
+    private func isUsable(_ state: TileLayerState, w: Double, h: Double) -> Bool {
+        if state.range.startX > state.range.endX || state.range.startY > state.range.endY { return true }
+        if state.requested.isEmpty { return false }
+        let finishedAll = state.finished.count >= state.requested.count
+        let placements = state.tiles.keys.map { key -> TilePlacement in
+            TileRenderLayout.getTilePlacement(tileX: key.x, tileY: key.y, tileZoom: key.z, renderZoom: state.zoom,
+                                              centerPixelX: state.centerPixelX, centerPixelY: state.centerPixelY,
+                                              viewportWidth: state.viewportWidth, viewportHeight: state.viewportHeight)
+        }
+        let coverage = TileRenderLayout.getViewportCoverage(placements, viewportWidth: state.viewportWidth, viewportHeight: state.viewportHeight)
+        if coverage >= 0.98 { return true }
+        // Whole world at this zoom fits into the viewport on either axis and every requested tile finished.
+        let world = 256.0 * pow(2.0, Double(state.zoom))
+        if (world <= w || world <= h) && finishedAll { return true }
+        // All requests completed (some tiles may legitimately be missing, e.g. HTTP 4xx): promote
+        // so the map never stays frozen on an older layer set.
+        if finishedAll { return true }
+        return false
+    }
+
+    private func issueRequests(for state: TileLayerState, layer: MapImageLayer, service: TileService) {
+        guard let controller = controller else { return }
+        let workers = controller.tileWorkerCount(for: layer)
+        let layerOutstanding = outstandingPerLayer[layer.id] ?? 0
+        var layerSlots = max(0, workers - layerOutstanding)
+        if layerSlots <= 0 { return }
+        let requests = TileRenderLayout.enumerateRequestsByDistance(state.range, centerPixelX: state.centerPixelX, centerPixelY: state.centerPixelY)
+        for request in requests {
+            if layerSlots <= 0 || globalOutstanding >= 8 { break }
+            let key = TileKey(z: state.zoom, x: request.x, y: request.y)
+            if state.requested.contains(key) { continue }
+            state.requested.insert(key)
+            layerSlots -= 1
+            globalOutstanding += 1
+            outstandingPerLayer[layer.id] = (outstandingPerLayer[layer.id] ?? 0) + 1
+            let requestX = request.x
+            let requestY = request.y
+            service.loadImage(z: state.zoom, x: request.x, y: request.y) { [weak self, weak state] image, imageZoom in
+                guard let self = self else { return }
+                self.globalOutstanding = max(0, self.globalOutstanding - 1)
+                self.outstandingPerLayer[layer.id] = max(0, (self.outstandingPerLayer[layer.id] ?? 1) - 1)
+                guard let state = state else {
+                    self.needsDisplay = true
+                    return
+                }
+                state.finished.insert(key)
+                if let image = image {
+                    // Parent-tile fallback returns an image for an ancestor tile: store it under
+                    // its own tile coordinates so it is drawn at the correct scaled placement.
+                    let shift = max(0, state.zoom - imageZoom)
+                    let actual = TileKey(z: imageZoom, x: requestX >> shift, y: requestY >> shift)
+                    state.tiles[actual] = NSImage(cgImage: image, size: NSSize(width: 256, height: 256))
+                }
+                self.needsDisplay = true
+            }
+        }
+    }
+
+    private func prefetchIfNeeded(after state: TileLayerState, layer: MapImageLayer, service: TileService) {
+        guard !state.didPrefetch, let controller = controller else { return }
+        state.didPrefetch = true
+        guard controller.tilePerformanceMode == .responsive, !service.source.containsOpenStreetMap else { return }
+        let range = TileRenderLayout.getVisibleTileRange(
+            centerPixelX: state.centerPixelX, centerPixelY: state.centerPixelY,
+            viewportWidth: state.viewportWidth, viewportHeight: state.viewportHeight,
+            zoom: state.zoom, tileBuffer: 1)
+        let requests = TileRenderLayout.enumerateRequestsByDistance(range, centerPixelX: state.centerPixelX, centerPixelY: state.centerPixelY)
+        var issued = 0
+        for request in requests {
+            if issued >= 24 { break }
+            if TileRenderLayout.contains(state.range, tileX: request.x, tileY: request.y) { continue }
+            let key = TileKey(z: state.zoom, x: request.x, y: request.y)
+            if state.requested.contains(key) { continue }
+            issued += 1
+            // Warm the disk + memory cache only; no state bookkeeping.
+            service.loadImage(z: state.zoom, x: request.x, y: request.y) { _, _ in }
+        }
+    }
+
+    private func drawAttribution(in context: NSGraphicsContext) {
+        guard let text = controller?.canvasAttributionText(), !text.isEmpty else { return }
+        let font = NSFont.systemFont(ofSize: 12)
+        let maxWidth = max(140, bounds.width - 40)
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ThemeUI.text]
+        let attributed = NSAttributedString(string: text, attributes: attributes)
+        let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+        let bounding = attributed.boundingRect(with: NSSize(width: maxWidth - 10, height: 200), options: options)
+        let width = ceil(min(maxWidth, bounding.width)) + 10
+        let height = ceil(bounding.height) + 4
+        let rect = NSRect(x: bounds.width - width - 6, y: bounds.height - height - 6, width: width, height: height)
+        ThemeUI.surface.setFill()
+        let card = NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2)
+        card.fill()
+        ThemeUI.border.setStroke()
+        card.lineWidth = 1
+        card.stroke()
+        attributed.draw(with: NSRect(x: rect.minX + 5, y: rect.minY + 2, width: rect.width - 10, height: rect.height - 4), options: options)
+    }
+
+    // MARK: Vector rendering
 
     private func visibleDrawFeatures() -> [MapFeature] {
         guard dataLayerVisible, dataLayerOpacity > 0 else { return [] }
@@ -316,10 +490,7 @@ final class MapCanvasView: NSView {
     private func drawVectorFeatures(in context: NSGraphicsContext) {
         if !dataLayerVisible || dataLayerOpacity <= 0 { return }
         let features = visibleDrawFeatures()
-        guard !features.isEmpty else {
-            drawSelectionHandles(in: context)
-            return
-        }
+        guard !features.isEmpty else { return }
         var ordered: [(feature: MapFeature, paint: VectorFeaturePaint)] = []
         ordered.reserveCapacity(features.count)
         for feature in features {
@@ -327,144 +498,136 @@ final class MapCanvasView: NSView {
         }
         ordered.sort { $0.paint.layerOrder < $1.paint.layerOrder }
         let opacity = CGFloat(dataLayerOpacity)
-
         vectorFeaturesDrawnCount += ordered.count
-        // Areas and lines first (already ordered), then points.
-        for entry in ordered {
-            drawFeature(entry.feature, paint: entry.paint, opacity: opacity)
+
+        // 1. Areas (order 10..50).
+        for entry in ordered where entry.feature.geometryType == .polygon {
+            drawArea(entry.feature, paint: entry.paint, opacity: opacity)
         }
-        // Labels on top of geometry.
-        if ordered.count <= 600 {
+        // 2. Lines: casing pass, then stroke pass.
+        for entry in ordered where entry.feature.geometryType == .lineString {
+            drawLine(entry.feature, paint: entry.paint, opacity: opacity, casingPass: true)
+        }
+        for entry in ordered where entry.feature.geometryType == .lineString {
+            drawLine(entry.feature, paint: entry.paint, opacity: opacity, casingPass: false)
+        }
+        // 3. Points with symbols.
+        for entry in ordered where entry.feature.geometryType == .point {
+            drawPoint(entry.feature, paint: entry.paint, opacity: opacity)
+        }
+        // 4. Hovered feature (not selected).
+        if let hovered = hoverFeature, !hovered.isHidden, !hovered.isSelected {
+            drawHover(hovered)
+        }
+        // 5. Labels.
+        if ordered.count <= 800 {
             drawLabels(ordered, opacity: opacity)
         }
-        // Hover highlight.
-        if let hovered = hoverFeature, !hovered.isHidden {
-            let paint = VectorFeatureStyler.paint(for: hovered, dark: darkAppearance)
-            drawHighlight(feature: hovered, paint: paint, color: ThemeUI.accent.withAlphaComponent(0.55), width: 8.0)
-            drawHighlight(feature: hovered, paint: paint, color: ThemeUI.accent.withAlphaComponent(0.95), width: 2.0)
-        }
-        drawSelectionHandles(in: context)
+        // 6. Selection overlay + 7. vertex handles.
+        drawSelection(in: context)
     }
 
     private func featurePath(_ feature: MapFeature, closed: Bool) -> NSBezierPath {
         let path = NSBezierPath()
         for part in feature.parts {
             guard let first = part.first else { continue }
-            path.move(to: screenPoint(for: first))
+            var last = screenPoint(for: first)
+            path.move(to: last)
             for point in part.dropFirst() {
-                path.line(to: screenPoint(for: point))
+                let p = screenPoint(for: point)
+                // Drop intermediate vertices closer than 0.8 px to the last emitted point; always keep the final vertex.
+                if point != part.last {
+                    let dx = p.x - last.x, dy = p.y - last.y
+                    if dx * dx + dy * dy < 0.64 { continue }
+                }
+                path.line(to: p)
+                last = p
             }
             if closed { path.close() }
         }
         return path
     }
 
-    private func drawFeature(_ feature: MapFeature, paint: VectorFeaturePaint, opacity: CGFloat) {
-        switch feature.geometryType {
-        case .point:
-            guard let point = feature.points.first else { return }
-            let center = screenPoint(for: point)
-            let radius = CGFloat(paint.radius)
-            let rect = NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-            let circle = NSBezierPath(ovalIn: rect)
-            if let fill = paint.fill {
-                fill.nsColor(alpha: Double(opacity)).setFill()
-                circle.fill()
-            }
-            if let stroke = paint.stroke, paint.strokeWidth > 0 {
-                stroke.nsColor(alpha: 0.9 * Double(opacity)).setStroke()
-                circle.lineWidth = CGFloat(paint.strokeWidth)
-                circle.stroke()
-            }
-        case .polygon:
-            let path = featurePath(feature, closed: true)
-            path.windingRule = .evenOdd
-            if let fill = paint.fill {
-                fill.nsColor(alpha: paint.fillOpacity * Double(opacity)).setFill()
-                path.fill()
-            }
-            if let stroke = paint.stroke, paint.strokeWidth > 0 {
-                stroke.nsColor(alpha: 0.72 * Double(opacity)).setStroke()
-                let outline = paint.kind == .building || paint.kind == .builtArea || paint.kind == .genericArea
-                path.lineWidth = CGFloat(max(paint.strokeWidth, outline ? 2.4 : 1.3))
-                path.stroke()
-            }
-        case .lineString:
+    private func drawArea(_ feature: MapFeature, paint: VectorFeaturePaint, opacity: CGFloat) {
+        let path = featurePath(feature, closed: true)
+        path.windingRule = .evenOdd
+        let outline = paint.kind == .building || paint.kind == .builtArea || paint.kind == .genericArea
+        if let fill = paint.fill {
+            fill.nsColor(alpha: paint.fillOpacity * Double(opacity)).setFill()
+            path.fill()
+        }
+        if let stroke = paint.stroke, paint.strokeWidth > 0 {
+            stroke.nsColor(alpha: 0.72 * Double(opacity)).setStroke()
+            path.lineWidth = CGFloat(max(paint.strokeWidth, outline ? 2.4 : 1.3))
+            path.stroke()
+        }
+    }
+
+    private func drawLine(_ feature: MapFeature, paint: VectorFeaturePaint, opacity: CGFloat, casingPass: Bool) {
+        if casingPass {
+            guard let casing = paint.casing, paint.casingWidth > paint.strokeWidth else { return }
             let path = featurePath(feature, closed: false)
-            if let casing = paint.casing, paint.casingWidth > paint.strokeWidth {
-                casing.nsColor(alpha: 0.34 * Double(opacity)).setStroke()
-                path.lineWidth = CGFloat(paint.casingWidth)
-                path.lineCapStyle = .round
-                path.lineJoinStyle = .round
-                path.setLineDash(nil, count: 0, phase: 0)
-                path.stroke()
-            }
-            if let stroke = paint.stroke, paint.strokeWidth > 0 {
-                stroke.nsColor(alpha: 0.72 * Double(opacity)).setStroke()
-                path.lineWidth = CGFloat(paint.strokeWidth)
-                path.lineCapStyle = .round
-                path.lineJoinStyle = .round
-                if let dash = paint.dash, !dash.isEmpty {
-                    // WPF dash lengths are multiples of the pen thickness.
-                    let scaled = dash.map { CGFloat($0 * paint.strokeWidth) }
-                    path.setLineDash(scaled, count: scaled.count, phase: 0)
-                } else {
-                    path.setLineDash(nil, count: 0, phase: 0)
-                }
-                path.stroke()
-            }
+            casing.nsColor(alpha: 0.34 * Double(opacity)).setStroke()
+            path.lineWidth = CGFloat(paint.casingWidth)
+            path.lineCapStyle = .butt
+            path.lineJoinStyle = .miter
+            path.miterLimit = 4
+            path.stroke()
+            return
+        }
+        guard let stroke = paint.stroke, paint.strokeWidth > 0 else { return }
+        let path = featurePath(feature, closed: false)
+        stroke.nsColor(alpha: 0.72 * Double(opacity)).setStroke()
+        path.lineWidth = CGFloat(paint.strokeWidth)
+        path.lineCapStyle = .butt
+        path.lineJoinStyle = .miter
+        path.miterLimit = 4
+        if let dash = paint.dash, !dash.isEmpty {
+            let scaled = dash.map { CGFloat($0 * paint.strokeWidth) }
+            path.setLineDash(scaled, count: scaled.count, phase: 0)
+        } else {
+            path.setLineDash(nil, count: 0, phase: 0)
+        }
+        path.stroke()
+    }
+
+    private func drawPoint(_ feature: MapFeature, paint: VectorFeaturePaint, opacity: CGFloat) {
+        guard let point = feature.points.first else { return }
+        let center = screenPoint(for: point)
+        let radius = CGFloat(paint.radius)
+        let rect = NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        let circle = NSBezierPath(ovalIn: rect)
+        if let fill = paint.fill {
+            fill.nsColor(alpha: Double(opacity)).setFill()
+            circle.fill()
+        }
+        if let stroke = paint.stroke, paint.strokeWidth > 0 {
+            stroke.nsColor(alpha: 0.9 * Double(opacity)).setStroke()
+            circle.lineWidth = CGFloat(paint.strokeWidth)
+            circle.stroke()
+        }
+        if let symbol = PointSymbolRenderer.symbol(for: feature), symbol != .circle, let stroke = paint.stroke {
+            let context = NSGraphicsContext.current?.cgContext
+            context?.saveGState()
+            PointSymbolRenderer.draw(symbol, at: center, radius: radius, color: stroke.nsColor(alpha: 0.9 * Double(opacity)).cgColor, context: context)
+            context?.restoreGState()
         }
     }
 
-    private func drawLabels(_ ordered: [(feature: MapFeature, paint: VectorFeaturePaint)], opacity: CGFloat) {
-        let font = NSFont.systemFont(ofSize: 11)
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: ThemeUI.text.withAlphaComponent(Double(opacity)),
-        ]
-        var drawn = 0
-        for entry in ordered where drawn < 400 {
-            guard let text = MapFeatureLabeler.label(for: entry.feature), !text.isEmpty, text.count <= 60 else { continue }
-            // Avoid crowding: labels for roads only from zoom 14, area labels from zoom 13.
-            if entry.feature.geometryType == .lineString && zoom < 14 { continue }
-            if entry.feature.geometryType == .polygon && zoom < 13 { continue }
-            var anchor: CGPoint
-            switch entry.feature.geometryType {
-            case .point:
-                guard let p = entry.feature.points.first else { continue }
-                anchor = screenPoint(for: p)
-                anchor.x += CGFloat(entry.paint.radius) + 3
-                anchor.y -= 7
-            case .lineString:
-                guard let p = entry.feature.points.first else { continue }
-                anchor = screenPoint(for: p)
-            case .polygon:
-                let b = entry.feature.bounds
-                guard b.isValid else { continue }
-                anchor = screenPoint(for: b.center)
-            }
-            if !bounds.insetBy(dx: -40, dy: -20).contains(anchor) { continue }
-            let string = NSAttributedString(string: text, attributes: attributes)
-            let size = string.size()
-            let background = NSRect(x: anchor.x - 3, y: anchor.y - 1, width: size.width + 6, height: size.height + 2)
-            ThemeUI.surface.withAlphaComponent(0.92).setFill()
-            NSBezierPath(roundedRect: background, xRadius: 3, yRadius: 3).fill()
-            ThemeUI.border.setStroke()
-            let border = NSBezierPath(roundedRect: background, xRadius: 3, yRadius: 3)
-            border.lineWidth = 1
-            border.stroke()
-            string.draw(at: NSPoint(x: anchor.x, y: anchor.y))
-            drawn += 1
-        }
+    private func drawHover(_ feature: MapFeature) {
+        let paint = VectorFeatureStyler.paint(for: feature, dark: darkAppearance)
+        let width = CGFloat(max(paint.strokeWidth, 2.0))
+        strokeHighlight(feature, paint: paint, color: ThemeUI.accent.withAlphaComponent(0.55), width: width + 6.0)
+        strokeHighlight(feature, paint: paint, color: ThemeUI.accent.withAlphaComponent(0.95), width: 2.0)
     }
 
-    private func drawHighlight(feature: MapFeature, paint: VectorFeaturePaint, color: NSColor, width: CGFloat) {
+    private func strokeHighlight(_ feature: MapFeature, paint: VectorFeaturePaint, color: NSColor, width: CGFloat) {
         color.setStroke()
         switch feature.geometryType {
         case .point:
             guard let p = feature.points.first else { return }
             let c = screenPoint(for: p)
-            let r = CGFloat(paint.radius) + width / 2
+            let r = max(CGFloat(paint.radius), 5.0) + width / 2
             let path = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
             path.lineWidth = width
             path.stroke()
@@ -477,35 +640,206 @@ final class MapCanvasView: NSView {
         }
     }
 
-    private func drawSelectionHandles(in context: NSGraphicsContext) {
+    // MARK: - Labels (MapFeatureLabeler rules)
+
+    private func labelStrings(for feature: MapFeature) -> [String] {
+        var labels: [String] = []
+        let keys = ["name", "name:zh", "name:zh-Hans", "name:en", "official_name", "short_name", "brand", "operator", "alt_name", "loc_name"]
+        var name: String?
+        for key in keys {
+            if let value = trimmedLabel(feature.attributes[key]) { name = value; break }
+        }
+        if name == nil {
+            for (key, value) in feature.attributes where key.lowercased().hasPrefix("name:") {
+                let suffix = key.dropFirst(5)
+                if suffix.count >= 2 && suffix.count <= 12 && suffix.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) {
+                    if let value = trimmedLabel(value) { name = value; break }
+                }
+            }
+        }
+        if let name = name { labels.append(name) }
+        if feature.attributes.keys.contains(where: { $0.caseInsensitiveCompare("highway") == .orderedSame }) {
+            let refKeys = ["ref", "int_ref", "nat_ref", "national_ref", "reg_ref", "regional_ref", "prov_ref", "province_ref", "county_ref", "local_ref", "route_ref", "unsigned_ref", "destination:ref", "ref:CN:national", "ref:CN:provincial", "ref:CN:county", "ref:cn:national", "ref:cn:provincial", "ref:cn:county"]
+            for key in refKeys {
+                if let raw = trimmedLabel(feature.attributes[key]) {
+                    let ref = raw.split(whereSeparator: { $0 == ";" || $0 == "," }).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: "/")
+                    if !ref.isEmpty, ref.lowercased() != (name ?? "").lowercased() {
+                        labels.append(ref)
+                        break
+                    }
+                }
+            }
+        }
+        return labels.map(normalizeLabel)
+    }
+
+    private func trimmedLabel(_ value: String?) -> String? {
+        guard let value = value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func normalizeLabel(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count > 48 {
+            return String(trimmed.prefix(45)) + "..."
+        }
+        return trimmed
+    }
+
+    private func drawLabels(_ ordered: [(feature: MapFeature, paint: VectorFeaturePaint)], opacity: CGFloat) {
+        let nameFont = NSFont.systemFont(ofSize: 12)
+        let refFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        let textColor = ThemeUI.text.withAlphaComponent(Double(opacity))
+        for entry in ordered {
+            let feature = entry.feature
+            let labels = labelStrings(for: feature)
+            guard !labels.isEmpty else { continue }
+            switch feature.geometryType {
+            case .point: if zoom < 10 { continue }
+            case .lineString: if zoom < 11 { continue }
+            case .polygon: if zoom < 11 { continue }
+            }
+            let anchor: CGPoint
+            switch feature.geometryType {
+            case .point:
+                guard let p = feature.points.first else { continue }
+                anchor = screenPoint(for: p)
+            case .polygon:
+                let b = feature.bounds
+                guard b.isValid else { continue }
+                anchor = screenPoint(for: b.center)
+            case .lineString:
+                guard let p = screenPointLabelAnchor(feature) else { continue }
+                anchor = p
+            }
+            if anchor.x < -100 || anchor.x > bounds.width + 100 || anchor.y < -60 || anchor.y > bounds.height + 60 { continue }
+            let isHighway = feature.attributes.keys.contains(where: { $0.caseInsensitiveCompare("highway") == .orderedSame })
+            if labels.count >= 2 {
+                drawNameLabel(labels[0], anchor: anchor, offset: -12, font: nameFont, color: textColor, extraPadding: 1)
+                drawRefShield(labels[1], anchor: anchor, offset: 12, font: refFont, color: textColor, extraPadding: 1, opacity: opacity)
+            } else {
+                let offset: CGFloat
+                switch feature.geometryType {
+                case .point: offset = -14
+                case .lineString: offset = -10
+                case .polygon: offset = -4
+                }
+                if isHighway && feature.geometryType != .point {
+                    drawRefShield(labels[0], anchor: anchor, offset: offset, font: refFont, color: textColor, extraPadding: 0, opacity: opacity)
+                } else {
+                    drawNameLabel(labels[0], anchor: anchor, offset: offset, font: nameFont, color: textColor, extraPadding: 0)
+                }
+            }
+        }
+    }
+
+    private func screenPointLabelAnchor(_ feature: MapFeature) -> CGPoint? {
+        var best: (length: Double, midpoint: CGPoint)?
+        for part in feature.parts where part.count >= 2 {
+            let points = part.map { screenPoint(for: $0) }
+            guard points.count >= 2 else { continue }
+            var total = 0.0
+            for i in 1..<points.count {
+                let dx = Double(points[i].x - points[i - 1].x), dy = Double(points[i].y - points[i - 1].y)
+                total += sqrt(dx * dx + dy * dy)
+            }
+            if best == nil || total > best!.length {
+                var remaining = total / 2
+                var midpoint = points[0]
+                for i in 1..<points.count {
+                    let dx = Double(points[i].x - points[i - 1].x), dy = Double(points[i].y - points[i - 1].y)
+                    let seg = sqrt(dx * dx + dy * dy)
+                    if seg >= remaining && seg > 0 {
+                        let t = remaining / seg
+                        midpoint = CGPoint(x: points[i - 1].x + CGFloat(dx) * CGFloat(t), y: points[i - 1].y + CGFloat(dy) * CGFloat(t))
+                        break
+                    }
+                    remaining -= seg
+                }
+                best = (total, midpoint)
+            }
+        }
+        return best?.midpoint
+    }
+
+    private func drawNameLabel(_ text: String, anchor: CGPoint, offset: CGFloat, font: NSFont, color: NSColor, extraPadding: CGFloat) {
+        let string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+        let size = string.size()
+        let width = ceil(size.width)
+        let height = ceil(size.height)
+        let rect = NSRect(x: anchor.x - width / 2, y: anchor.y - height / 2 + offset, width: width + extraPadding, height: height)
+        string.draw(in: rect)
+    }
+
+    private func drawRefShield(_ text: String, anchor: CGPoint, offset: CGFloat, font: NSFont, color: NSColor, extraPadding: CGFloat, opacity: CGFloat) {
+        let string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+        let size = string.size()
+        let paddingX: CGFloat = 6 + extraPadding
+        let paddingY: CGFloat = 2
+        let width = ceil(size.width) + paddingX * 2
+        let height = ceil(size.height) + paddingY * 2
+        let rect = NSRect(x: anchor.x - width / 2, y: anchor.y - height / 2 + offset, width: width, height: height)
+        ThemeUI.surface.withAlphaComponent(0.92 * opacity).setFill()
+        let shield = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
+        shield.fill()
+        ThemeUI.border.withAlphaComponent(opacity).setStroke()
+        shield.lineWidth = 1
+        shield.stroke()
+        string.draw(at: NSPoint(x: rect.minX + paddingX, y: rect.minY + paddingY))
+    }
+
+    // MARK: - Selection / hover handles
+
+    private func drawSelection(in context: NSGraphicsContext) {
         let selected = session.selectedFeatures
         guard !selected.isEmpty else { return }
-        // Selection outline.
         for feature in selected {
             let paint = VectorFeatureStyler.paint(for: feature, dark: darkAppearance)
-            drawHighlight(feature: feature, paint: paint, color: ThemeUI.accent, width: 2.0)
+            switch feature.geometryType {
+            case .polygon:
+                let path = featurePath(feature, closed: true)
+                path.windingRule = .evenOdd
+                ThemeUI.selection.withAlphaComponent(0.35).setFill()
+                path.fill()
+                ThemeUI.accent.setStroke()
+                path.lineWidth = 2.0
+                path.stroke()
+            case .lineString:
+                let path = featurePath(feature, closed: false)
+                ThemeUI.accent.setStroke()
+                path.lineWidth = CGFloat(max(paint.strokeWidth + 3.0, 4.0))
+                path.lineJoinStyle = .round
+                path.stroke()
+            case .point:
+                guard let p = feature.points.first else { continue }
+                let c = screenPoint(for: p)
+                let r: CGFloat = 6.0
+                let circle = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
+                ThemeUI.selection.withAlphaComponent(0.35).setFill()
+                circle.fill()
+                ThemeUI.accent.setStroke()
+                circle.lineWidth = 2.0
+                circle.stroke()
+            }
         }
-        // Vertex handles for selected features (drawn at every zoom; canvas-clamped).
-        guard zoom >= 10 || selected.count <= 20 else { return }
-        let handleSize: CGFloat = 7
-        for feature in selected {
+        // Vertex handles for selected non-point features.
+        for feature in selected where feature.geometryType != .point {
             for (partIndex, part) in feature.parts.enumerated() {
-                for (index, point) in part.enumerated() {
-                    let p = screenPoint(for: point)
+                let count = (part.count > 2 && part.first == part.last) ? part.count - 1 : part.count
+                for index in 0..<count {
+                    let p = screenPoint(for: part[index])
                     if !bounds.insetBy(dx: -10, dy: -10).contains(p) { continue }
-                    let rect = NSRect(x: p.x - handleSize / 2, y: p.y - handleSize / 2, width: handleSize, height: handleSize)
                     let isHovered = hoverVertex?.feature === feature && hoverVertex?.part == partIndex && hoverVertex?.index == index
-                    (isHovered ? ThemeUI.accent : ThemeUI.surface).setFill()
-                    rect.fill()
-                    if isHovered {
-                        ThemeUI.accentText.setFill()
-                        let inner = rect.insetBy(dx: 2, dy: 2)
-                        inner.fill()
-                    }
+                    let r: CGFloat = isHovered ? 6.5 : 4.5
+                    let rect = NSRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)
+                    let circle = NSBezierPath(ovalIn: rect)
+                    let fill = isHovered ? ThemeUI.accent.withAlphaComponent(0.25) : ThemeUI.selection.withAlphaComponent(0.35)
+                    fill.setFill()
+                    circle.fill()
                     ThemeUI.accent.setStroke()
-                    let path = NSBezierPath(rect: rect)
-                    path.lineWidth = 1.6
-                    path.stroke()
+                    circle.lineWidth = isHovered ? 2.0 : 1.6
+                    circle.stroke()
                 }
             }
         }
@@ -515,24 +849,49 @@ final class MapCanvasView: NSView {
         guard session.isDrafting else { return }
         let points = session.draftPoints
         let area = mode == .drawArea
-        let path = NSBezierPath()
         let first = screenPoint(for: points[0])
-        path.move(to: first)
-        for p in points.dropFirst() { path.line(to: screenPoint(for: p)) }
+        // Committed polyline: accent solid 2.0.
+        let committed = NSBezierPath()
+        committed.move(to: first)
+        for p in points.dropFirst() { committed.line(to: screenPoint(for: p)) }
+        ThemeUI.accent.setStroke()
+        committed.lineWidth = 2.0
+        committed.lineJoinStyle = .round
+        committed.stroke()
+        // Pending segment to the pointer: dashed accent@0.9 1.5 [5,3].
         if let mouse = currentMouse {
-            path.line(to: snapPointForScreen(mouse))
-            if area && points.count >= 2 { path.line(to: first) }
-        }
-        ThemeUI.accent.withAlphaComponent(0.9).setStroke()
-        path.lineWidth = 2.0
-        let dash: [CGFloat] = [6, 4]
-        path.setLineDash(dash, count: 2, phase: 0)
-        path.stroke()
-        for p in points {
-            let s = screenPoint(for: p)
-            let rect = NSRect(x: s.x - 4, y: s.y - 4, width: 8, height: 8)
-            ThemeUI.accent.setFill()
-            NSBezierPath(ovalIn: rect).fill()
+            let target = snapPointForScreen(mouse)
+            let pending = NSBezierPath()
+            let start = points.last.map { screenPoint(for: $0) } ?? first
+            pending.move(to: start)
+            pending.line(to: target)
+            if area && points.count >= 2 { pending.line(to: first) }
+            ThemeUI.accent.withAlphaComponent(0.9).setStroke()
+            pending.lineWidth = 1.5
+            pending.setLineDash([5, 3], count: 2, phase: 0)
+            pending.stroke()
+            if draftSnapKind == .vertex {
+                let r: CGFloat = 8.0
+                let ring = NSBezierPath(ovalIn: NSRect(x: target.x - r, y: target.y - r, width: r * 2, height: r * 2))
+                ring.lineWidth = 2.0
+                ThemeUI.accent.setStroke()
+                ring.stroke()
+            } else if draftSnapKind == .segment {
+                let r: CGFloat = 5.0
+                let dot = NSBezierPath(ovalIn: NSRect(x: target.x - r, y: target.y - r, width: r * 2, height: r * 2))
+                ThemeUI.accent.withAlphaComponent(0.25).setFill()
+                dot.fill()
+                ThemeUI.accent.setStroke()
+                dot.lineWidth = 2.0
+                dot.stroke()
+            }
+            // Closing anchor hint: hovering the first vertex closes an area.
+            if points.count >= 3, let firstGeo = points.first, snappedVertexPoint(mouse) == firstGeo {
+                let ring = NSBezierPath(ovalIn: NSRect(x: first.x - 8, y: first.y - 8, width: 16, height: 16))
+                ring.lineWidth = 2.0
+                ThemeUI.accent.setStroke()
+                ring.stroke()
+            }
         }
     }
 
@@ -543,8 +902,6 @@ final class MapCanvasView: NSView {
         ThemeUI.accent.setStroke()
         let path = NSBezierPath(rect: rect)
         path.lineWidth = 1
-        let dash: [CGFloat] = [4, 3]
-        path.setLineDash(dash, count: 2, phase: 0)
         path.stroke()
     }
 
@@ -574,7 +931,8 @@ final class MapCanvasView: NSView {
                     let a = screenPoint(for: part[seg])
                     let b = screenPoint(for: part[seg + 1])
                     let d = distanceToSegment(p, a, b)
-                    if d <= tolerance, best == nil || d < best!.distance {
+                    // Ties favor later items (<=), like the original.
+                    if d <= tolerance, best == nil || d <= best!.distance {
                         let dx = b.x - a.x
                         let dy = b.y - a.y
                         let lengthSquared = dx * dx + dy * dy
@@ -612,7 +970,7 @@ final class MapCanvasView: NSView {
                 for (index, point) in part.enumerated() {
                     if let ex = excluding, ex.0 === feature, ex.1 == partIndex, ex.2 == index { continue }
                     let d = distance(p, screenPoint(for: point))
-                    if d <= tolerance, best == nil || d < best!.distance {
+                    if d <= tolerance, best == nil || d <= best!.distance {
                         best = (feature, partIndex, index, d)
                     }
                 }
@@ -624,31 +982,34 @@ final class MapCanvasView: NSView {
     /// Full feature hit test (points, polygon interiors, line proximity). Top-most features win.
     private func hitTestFeature(at p: CGPoint) -> MapFeature? {
         let features = visibleDrawFeatures()
-        // Vertices of selected features have priority.
         for feature in session.selectedFeatures.reversed() {
-            if let v = nearestVertex(at: p, in: [feature], tolerance: 8), v.distance <= 8 {
+            if nearestVertex(at: p, in: [feature], tolerance: 8) != nil {
                 return feature
             }
         }
-        // Points first (they are drawn on top).
         for feature in features.reversed() where feature.geometryType == .point {
             guard let point = feature.points.first else { continue }
             if distance(p, screenPoint(for: point)) <= 9 { return feature }
         }
-        for feature in features.reversed() where feature.geometryType != .point {
-            if feature.geometryType == .polygon && pointInPolygon(p, feature: feature) { return feature }
+        for feature in features.reversed() where feature.geometryType == .polygon {
+            if pointInPolygon(p, feature: feature) { return feature }
         }
-        if let seg = nearestSegmentHit(at: p, in: features, tolerance: 8) { return seg.feature }
+        if let seg = nearestSegmentHit(at: p, in: features, tolerance: 10) { return seg.feature }
         return nil
     }
 
-    /// Snaps a screen point to existing vertices (10 px) or segments (8 px) while drawing.
+    private func snappedVertexPoint(_ p: CGPoint) -> GeoPoint? {
+        let features = visibleDrawFeatures()
+        if let v = nearestVertex(at: p, in: features, tolerance: 10), let point = v.feature.parts[safe: v.part]?[safe: v.index] {
+            return point
+        }
+        return nil
+    }
+
     private func snapPointForScreen(_ p: CGPoint) -> CGPoint {
         let features = visibleDrawFeatures()
-        if let v = nearestVertex(at: p, in: features, tolerance: 10) {
-            for feature in features where feature === v.feature {
-                if let point = feature.parts[safe: v.part]?[safe: v.index] { return screenPoint(for: point) }
-            }
+        if let v = nearestVertex(at: p, in: features, tolerance: 10), let point = v.feature.parts[safe: v.part]?[safe: v.index] {
+            return screenPoint(for: point)
         }
         if let seg = nearestSegmentHit(at: p, in: features, tolerance: 8) {
             return seg.screenPoint
@@ -658,18 +1019,17 @@ final class MapCanvasView: NSView {
 
     private func snappedGeoPoint(forScreen p: CGPoint) -> GeoPoint {
         let features = visibleDrawFeatures()
-        if let v = nearestVertex(at: p, in: features, tolerance: 10),
-           let point = v.feature.parts[safe: v.part]?[safe: v.index] {
+        if let v = nearestVertex(at: p, in: features, tolerance: 10), let point = v.feature.parts[safe: v.part]?[safe: v.index] {
+            draftSnapKind = .vertex
             return point
         }
         if let seg = nearestSegmentHit(at: p, in: features, tolerance: 8),
            let a = seg.feature.parts[safe: seg.part]?[safe: seg.segment],
            let b = seg.feature.parts[safe: seg.part]?[safe: seg.segment + 1] {
-            // Interpolate geographically using the screen projection parameter t.
-            return GeoPoint(
-                longitude: a.longitude + (b.longitude - a.longitude) * Double(seg.t),
-                latitude: a.latitude + (b.latitude - a.latitude) * Double(seg.t))
+            draftSnapKind = .segment
+            return GeoPoint(longitude: a.longitude + (b.longitude - a.longitude) * Double(seg.t), latitude: a.latitude + (b.latitude - a.latitude) * Double(seg.t))
         }
+        draftSnapKind = .none
         return geoPoint(forScreen: p)
     }
 
@@ -679,18 +1039,24 @@ final class MapCanvasView: NSView {
         window?.makeFirstResponder(self)
         let p = convert(event.locationInWindow, from: nil)
         currentMouse = p
+        if mode == .pan {
+            dragState = .pan(lastPoint: p)
+            NSCursor.closedHand.set()
+            return
+        }
         if event.clickCount >= 2 {
             handleDoubleClick(at: p)
             return
         }
         switch mode {
+        case .pan:
+            break
         case .select, .boxSelect:
             if mode == .boxSelect {
                 dragState = .boxSelect(start: p, additive: event.modifierFlags.contains(.shift))
                 boxSelectRect = NSRect(origin: p, size: .zero)
                 return
             }
-            // Vertex drag on selected features.
             let selected = session.selectedFeatures
             if let v = nearestVertex(at: p, in: selected, tolerance: 8), let point = v.feature.parts[safe: v.part]?[safe: v.index] {
                 dragState = .vertex(feature: v.feature, part: v.part, index: v.index, originalPoint: point, baseline: snapshotGeometry(), lastPlan: [])
@@ -715,9 +1081,10 @@ final class MapCanvasView: NSView {
             let point = snappedGeoPoint(forScreen: p)
             if !session.isDrafting {
                 session.startDraft(at: point)
-            } else if mode == .drawArea, session.draftPoints.count >= 3, let first = session.draftPoints.first, first == point {
+            } else if let first = session.draftPoints.first, first == point, session.draftPoints.count >= 3 {
+                // Clicking the first vertex closes the draft into an area (DrawLine mode).
                 session.finishDraft(area: true)
-                controller?.canvasStatusChanged()
+                controller?.canvasGeometryDidChange()
             } else {
                 session.appendDraftPoint(point)
             }
@@ -746,18 +1113,16 @@ final class MapCanvasView: NSView {
         switch mode {
         case .drawLine:
             session.finishDraft(area: false)
-            controller?.canvasStatusChanged()
+            controller?.canvasGeometryDidChange()
         case .drawArea:
             session.finishDraft(area: true)
-            controller?.canvasStatusChanged()
+            controller?.canvasGeometryDidChange()
         case .select, .boxSelect:
             let features = visibleDrawFeatures()
             if let seg = nearestSegmentHit(at: p, in: features, tolerance: 10),
                let a = seg.feature.parts[safe: seg.part]?[safe: seg.segment],
                let b = seg.feature.parts[safe: seg.part]?[safe: seg.segment + 1] {
-                let point = GeoPoint(
-                    longitude: a.longitude + (b.longitude - a.longitude) * Double(seg.t),
-                    latitude: a.latitude + (b.latitude - a.latitude) * Double(seg.t))
+                let point = GeoPoint(longitude: a.longitude + (b.longitude - a.longitude) * Double(seg.t), latitude: a.latitude + (b.latitude - a.latitude) * Double(seg.t))
                 session.insertVertex(feature: seg.feature, part: seg.part, segment: seg.segment, at: point)
                 session.select(seg.feature, additive: false)
             }
@@ -773,9 +1138,10 @@ final class MapCanvasView: NSView {
         switch dragState {
         case .none:
             handleHover(at: p)
-        case .boxSelect(let start, let additive):
+        case .pan(let last):
+            pan(to: p, from: last)
+        case .boxSelect(let start, _):
             boxSelectRect = NSRect(x: min(start.x, p.x), y: min(start.y, p.y), width: abs(p.x - start.x), height: abs(p.y - start.y))
-            _ = additive
             needsDisplay = true
         case .vertex(let feature, let part, let index, let originalPoint, let baseline, _):
             let newPoint = geoPoint(forScreen: p)
@@ -800,11 +1166,6 @@ final class MapCanvasView: NSView {
             }
             controller?.canvasGeometryDidChange()
             needsDisplay = true
-        default:
-            break
-        }
-        // Move and rotate drags need the original baseline from the state enum.
-        switch dragState {
         case .move(let startGeo, let baseline, _):
             restoreBaseline(baseline)
             let current = geoPoint(forScreen: p)
@@ -822,8 +1183,6 @@ final class MapCanvasView: NSView {
             dragState = .rotate(centerScreen: centerScreen, startAngle: startAngle, baseline: baseline, lastPlan: plan)
             controller?.canvasGeometryDidChange()
             needsDisplay = true
-        default:
-            break
         }
     }
 
@@ -831,19 +1190,20 @@ final class MapCanvasView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         currentMouse = p
         switch dragState {
+        case .pan:
+            window?.invalidateCursorRects(for: self)
         case .boxSelect(let start, let additive):
             let rect = NSRect(x: min(start.x, p.x), y: min(start.y, p.y), width: abs(p.x - start.x), height: abs(p.y - start.y))
             boxSelectRect = nil
             if rect.width > 3 || rect.height > 3 {
                 selectFeatures(inScreenRect: rect, additive: additive)
             }
-        case .vertex(_, _, _, let originalPoint, let baseline, let plan):
-            if let last = plan.last, last.after.first?.first != nil, last.after != last.before {
+        case .vertex(_, _, _, _, let baseline, let plan):
+            if !plan.isEmpty, plan.contains(where: { $0.before != $0.after }) {
                 session.applyPlan(plan, title: "Move vertex")
             } else {
                 restoreBaseline(baseline)
             }
-            _ = originalPoint
             controller?.canvasGeometryDidChange()
         case .move(_, let baseline, let plan):
             if !plan.isEmpty, plan.contains(where: { $0.before != $0.after }) {
@@ -866,6 +1226,22 @@ final class MapCanvasView: NSView {
         needsDisplay = true
     }
 
+    /// Pan by the pointer delta so the geographic content follows the drag.
+    func pan(to p: CGPoint, from last: CGPoint) {
+        let dx = Double(p.x - last.x)
+        let dy = Double(p.y - last.y)
+        let center = centerPixel(atZoom: zoom)
+        let display = GeoConverter.pixelXYToLatLon(pixelX: center.x - dx, pixelY: center.y - dy, zoom: zoom)
+        let doc = displayTransform.displayToDocument(GeoPoint(longitude: display.longitude, latitude: display.latitude))
+        if doc.latitude.isFinite && doc.longitude.isFinite {
+            centerLat = GeoConverter.clampLatitude(doc.latitude)
+            centerLon = doc.longitude
+        }
+        dragState = .pan(lastPoint: p)
+        needsDisplay = true
+        controller?.canvasViewportDidChange()
+    }
+
     private func selectFeatures(inScreenRect rect: NSRect, additive: Bool) {
         let features = visibleDrawFeatures()
         if !additive { session.clearSelectionQuietlyPublic() }
@@ -873,7 +1249,6 @@ final class MapCanvasView: NSView {
         for feature in features {
             let b = feature.bounds
             guard b.isValid else { continue }
-            // Transform bounding box corners (approx; adequate for selection).
             let p1 = screenPoint(for: GeoPoint(longitude: b.minLongitude, latitude: b.maxLatitude))
             let p2 = screenPoint(for: GeoPoint(longitude: b.maxLongitude, latitude: b.minLatitude))
             let featureRect = NSRect(x: min(p1.x, p2.x), y: min(p1.y, p2.y), width: abs(p2.x - p1.x), height: abs(p2.y - p1.y))
@@ -898,7 +1273,7 @@ final class MapCanvasView: NSView {
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        panDrag(to: convert(event.locationInWindow, from: nil))
+        if case .pan(let last) = dragState { pan(to: convert(event.locationInWindow, from: nil), from: last) }
     }
 
     override func rightMouseUp(with event: NSEvent) {
@@ -911,30 +1286,14 @@ final class MapCanvasView: NSView {
     }
 
     override func otherMouseDragged(with event: NSEvent) {
-        panDrag(to: convert(event.locationInWindow, from: nil))
+        if case .pan(let last) = dragState { pan(to: convert(event.locationInWindow, from: nil), from: last) }
     }
 
     override func otherMouseUp(with event: NSEvent) {
         dragState = .none
     }
 
-    private func panDrag(to p: CGPoint) {
-        guard case .pan(let last) = dragState else { return }
-        let dx = Double(p.x - last.x)
-        let dy = Double(p.y - last.y)
-        let center = centerPixel(atZoom: zoom)
-        let display = GeoConverter.pixelXYToLatLon(pixelX: center.x - dx, pixelY: center.y - dy, zoom: zoom)
-        let doc = displayTransform.displayToDocument(GeoPoint(longitude: display.longitude, latitude: display.latitude))
-        if doc.latitude.isFinite && doc.longitude.isFinite {
-            centerLat = GeoConverter.clampLatitude(doc.latitude)
-            centerLon = doc.longitude
-        }
-        dragState = .pan(lastPoint: p)
-        needsDisplay = true
-        controller?.canvasViewportDidChange()
-    }
-
-    // MARK: - Zoom (scroll wheel + magnify)
+    // MARK: - Zoom (scroll wheel)
 
     override func scrollWheel(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
@@ -962,9 +1321,10 @@ final class MapCanvasView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         currentMouse = p
         handleHover(at: p)
-        let geo = geoPoint(forScreen: p)
-        onCursorGeo?(geo.isValid ? geo : nil)
-        if session.isDrafting { needsDisplay = true }
+        if session.isDrafting {
+            _ = snappedGeoPoint(forScreen: p)
+            needsDisplay = true
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -976,7 +1336,6 @@ final class MapCanvasView: NSView {
     }
 
     private func handleHover(at p: CGPoint) {
-        let features = visibleDrawFeatures()
         let vertex = nearestVertex(at: p, in: session.selectedFeatures, tolerance: 8)
         hoverVertex = vertex.map { ($0.feature, $0.part, $0.index) }
         if vertex != nil {
@@ -991,7 +1350,7 @@ final class MapCanvasView: NSView {
         onCursorGeo?(geo.isValid ? geo : nil)
     }
 
-    // MARK: - Keyboard (canvas-level plain keys; ⌘ shortcuts are menu key equivalents)
+    // MARK: - Keyboard (plain keys; ⌘ shortcuts are menu key equivalents)
 
     override func keyDown(with event: NSEvent) {
         if controller?.handleCanvasKey(event, canvas: self) == true { return }

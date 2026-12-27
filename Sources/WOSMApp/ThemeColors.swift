@@ -27,6 +27,15 @@ enum ThemeUI {
     static var accentText: NSColor { palette.accentText.nsColor }
     static var error: NSColor { palette.error.nsColor }
 
+    /// Makes standard AppKit controls (buttons, tables, template icons, scrollbars) follow the
+    /// active WOSM theme's light/dark mode instead of the system appearance.
+    static func applyWindowAppearance(to window: NSWindow?) {
+        if #available(macOS 10.14, *) {
+            let dark = ThemeService.shared.effectiveThemeId == "dark"
+            window?.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        }
+    }
+
     static func applyNavigationBarAppearance() {
         // Make standard NSToolbar/NavigationBar-style controls blend into the palette on 10.13 too.
         // The app draws its own palette; keep the Aqua control appearance on 10.13.
@@ -39,6 +48,8 @@ final class ThemedView: NSView {
     var background: NSColor = ThemeUI.window { didSet { needsDisplay = true } }
     var drawsTopBorder = false
     var drawsBottomBorder = false
+    var drawsBorder = false
+    var cornerRadius: CGFloat = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -59,8 +70,20 @@ final class ThemedView: NSView {
         guard let context = NSGraphicsContext.current else { return }
         context.saveGraphicsState()
         context.cgContext.clip(to: bounds)
-        background.setFill()
-        dirtyRect.intersection(bounds).fill()
+        if cornerRadius > 0 || drawsBorder {
+            let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+            let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
+            background.setFill()
+            path.fill()
+            if drawsBorder {
+                ThemeUI.border.setStroke()
+                path.lineWidth = 1
+                path.stroke()
+            }
+        } else {
+            background.setFill()
+            dirtyRect.intersection(bounds).fill()
+        }
         ThemeUI.border.setFill()
         if drawsTopBorder {
             NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()

@@ -36,44 +36,45 @@ public final class TileService {
     }
 
     /// Loads the tile image, falling back to parent tiles when the source defines no-tile
-    /// signatures. Completion runs on the main queue; `isFallback` is true for scaled parents.
-    public func loadImage(z: Int, x: Int, y: Int, completion: @escaping (CGImage?, Bool) -> Void) {
+    /// signatures. Completion runs on the main queue; `imageZoom` is the zoom level of the
+    /// returned image (equal to `z` for exact tiles, smaller for scaled-up parent tiles).
+    public func loadImage(z: Int, x: Int, y: Int, completion: @escaping (CGImage?, Int) -> Void) {
         if let key = memoryKey(z: z, x: x, y: y), let cached = memoryCache.get(key) {
-            DispatchQueue.main.async { completion(cached, false) }
+            DispatchQueue.main.async { completion(cached, z) }
             return
         }
         loadExact(z: z, x: x, y: y) { [weak self] image in
             guard let self = self else { return }
             if let image = image {
-                DispatchQueue.main.async { completion(image, false) }
+                DispatchQueue.main.async { completion(image, z) }
                 return
             }
             guard self.source.allowsParentFallback else {
-                DispatchQueue.main.async { completion(nil, false) }
+                DispatchQueue.main.async { completion(nil, z) }
                 return
             }
-            self.loadParent(z: z - 1, targetX: x, targetY: y, originalZoom: z) { fallbackImage in
-                DispatchQueue.main.async { completion(fallbackImage, fallbackImage != nil) }
+            self.loadParent(z: z - 1, targetX: x, targetY: y, originalZoom: z) { fallbackImage, fallbackZoom in
+                DispatchQueue.main.async { completion(fallbackImage, fallbackZoom) }
             }
         }
     }
 
-    private func loadParent(z: Int, targetX: Int, targetY: Int, originalZoom: Int, completion: @escaping (CGImage?) -> Void) {
+    private func loadParent(z: Int, targetX: Int, targetY: Int, originalZoom: Int, completion: @escaping (CGImage?, Int) -> Void) {
         guard z >= source.imageMinZoom, z >= 0 else {
-            completion(nil)
+            completion(nil, originalZoom)
             return
         }
         let shift = originalZoom - z
         let px = targetX >> shift
         let py = targetY >> shift
         if let key = memoryKey(z: z, x: px, y: py), let cached = memoryCache.get(key) {
-            completion(cached)
+            completion(cached, z)
             return
         }
         loadExact(z: z, x: px, y: py) { [weak self] image in
             guard let self = self else { return }
             if let image = image {
-                completion(image)
+                completion(image, z)
             } else {
                 self.loadParent(z: z - 1, targetX: targetX, targetY: targetY, originalZoom: originalZoom, completion: completion)
             }

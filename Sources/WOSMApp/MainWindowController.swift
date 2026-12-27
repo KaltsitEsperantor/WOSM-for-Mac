@@ -1,20 +1,96 @@
 import AppKit
 import WOSMCore
 
-/// Main application window: toolbar, map canvas, right panel and status bar, plus all menu actions.
-final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitViewDelegate {
+/// A tool-rail / toolbar button that paints a selection background while active, matching the
+/// original WPF tool buttons.
+final class ActiveHighlightButton: NSButton {
+    var isActive = false {
+        didSet { needsDisplay = true }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if isActive {
+            ThemeUI.selection.setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 2, yRadius: 2).fill()
+        }
+        super.draw(dirtyRect)
+    }
+}
+
+/// Draggable vertical splitter between the map area and the right panel.
+final class PanelSplitterView: NSView {
+    weak var controller: MainWindowController?
+    private var dragStartX: CGFloat = 0
+    private var dragStartWidth: CGFloat = 0
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current else { return }
+        context.saveGraphicsState()
+        context.cgContext.clip(to: bounds)
+        ThemeUI.window.setFill()
+        dirtyRect.intersection(bounds).fill()
+        ThemeUI.border.setFill()
+        NSRect(x: bounds.midX - 0.5, y: 0, width: 1, height: bounds.height).fill()
+        context.restoreGraphicsState()
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dragStartX = convert(event.locationInWindow, from: nil).x
+        dragStartWidth = controller?.currentPanelWidth ?? 380
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let x = convert(event.locationInWindow, from: nil).x
+        controller?.setPanelWidth(dragStartWidth - (x - dragStartX))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        controller?.panelWidthDidFinishChanging()
+    }
+}
+
+/// Main application window mirroring the original WPF layout:
+/// toolbar row (icon buttons + layer/mode status) / left tool rail (60px) / centre map area
+/// (zoom row + bordered viewport) / right panel (380px) / status bar + bottom-right toast overlay.
+final class MainWindowController: NSWindowController, NSWindowDelegate {
     var settings: AppSettings
     let session = EditorSession()
 
+    private var rootView: ThemedView!
+    private var toolbarRow: ThemedView!
+    private var activeLayerLabel: NSTextField!
+    private var modeStatusLabel: NSTextField!
+    private var contentRow: ThemedView!
+    private var railView: ThemedView!
+    private var centerArea: ThemedView!
+    private var viewportFrame: ThemedView!
     private var canvas: MapCanvasView!
     private var panel: RightPanelView!
-    private var splitView: NSSplitView!
-    private var toolbarView: ThemedView!
-    private var statusView: ThemedView!
-    private var coordLabel: NSTextField!
-    private var messageLabel: NSTextField!
-    private var rightStatusLabel: NSTextField!
-    private var toolButtons: [EditorMode: NSButton] = [:]
+    private var panelSplitter: PanelSplitterView!
+    private var panelWidthConstraint: NSLayoutConstraint!
+    private var panelTrailingToContent: NSLayoutConstraint!
+    private var centerTrailingToContent: NSLayoutConstraint!
+    private var centerToSplitter: NSLayoutConstraint!
+    private var splitterToPanel: NSLayoutConstraint!
+    private var statusBar: ThemedView!
+    private var docStatusLabel: NSTextField!
+    private var measurementLabel: NSTextField!
+    private var pointerLabel: NSTextField!
+    private var selectionCountLabel: NSTextField!
+    private var togglePanelButton: NSButton!
+    private var zoomField: NSTextField!
+    private var toastStack: NSStackView!
+    private var toasts: [NSView] = []
+
+    private var toolbarButtons: [NSButton] = []
+    private var railButtons: [EditorMode: ActiveHighlightButton] = [:]
+    private var railOrder: [ActiveHighlightButton] = []
     private var isRightPanelVisible = true
     private var keyCommandBuffer = ""
     private var tileServiceCache: [String: TileService] = [:]
@@ -24,29 +100,36 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private var validatorController: DataValidatorWindowController?
     private var presetBrowserController: PresetBrowserWindowController?
     private var currentHoverGeo: GeoPoint?
+    private var lastDocumentStatus = ""
 
     init(settings: AppSettings) {
         self.settings = settings
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let width = min(1920, max(900, screen.width * 0.92))
+        let height = min(1080, max(560, screen.height * 0.92))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false)
         window.title = AppInfo.name
-        window.minSize = NSSize(width: 900, height: 560)
+        window.minSize = NSSize(width: 820, height: 520)
         window.backgroundColor = ThemeUI.window
         window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self
-        window.setFrameAutosaveName("WOSMMainWindow")
+        window.center()
         isRightPanelVisible = settings.workbenchLayout.isRightPanelVisible
         buildUI()
         wireSession()
         applySettingsToCanvas()
         syncDataLayerEntry()
+        setMode(.select, silent: true)
+        ThemeUI.applyWindowAppearance(to: window)
         window.makeFirstResponder(canvas)
         updateWindowTitle()
-        showStatus("Ready — open a map file (⌘O) or add an imagery layer.")
+        updateDocumentStatus("Ready — open a map file (⌘O) or add an imagery layer.")
+        updateZoomUI()
     }
 
     required init?(coder: NSCoder) {
@@ -57,157 +140,327 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     private func buildUI() {
         guard let window = window else { return }
-        let root = ThemedView()
-        root.background = ThemeUI.window
-        window.contentView = root
+        rootView = ThemedView()
+        rootView.background = ThemeUI.window
+        window.contentView = rootView
 
-        toolbarView = ThemedView()
-        toolbarView.background = ThemeUI.surface
-        toolbarView.drawsBottomBorder = true
-        toolbarView.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(toolbarView)
+        // Row 1: toolbar (on window background, like the original).
+        toolbarRow = ThemedView()
+        toolbarRow.background = ThemeUI.window
+        toolbarRow.translatesAutoresizingMaskIntoConstraints = false
+        rootView.addSubview(toolbarRow)
+
+        // Row 2: content row (rail / centre / panel).
+        contentRow = ThemedView()
+        contentRow.background = ThemeUI.window
+        contentRow.translatesAutoresizingMaskIntoConstraints = false
+        rootView.addSubview(contentRow)
+
+        // Row 3: status bar.
+        statusBar = ThemedView()
+        statusBar.background = ThemeUI.surface
+        statusBar.drawsTopBorder = true
+        statusBar.translatesAutoresizingMaskIntoConstraints = false
+        rootView.addSubview(statusBar)
+
+        NSLayoutConstraint.activate([
+            toolbarRow.topAnchor.constraint(equalTo: rootView.topAnchor),
+            toolbarRow.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            toolbarRow.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            toolbarRow.heightAnchor.constraint(equalToConstant: 46),
+            contentRow.topAnchor.constraint(equalTo: toolbarRow.bottomAnchor),
+            contentRow.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            contentRow.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            contentRow.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
+            statusBar.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            statusBar.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            statusBar.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+            statusBar.heightAnchor.constraint(equalToConstant: 28),
+        ])
+
+        buildToolbarRow()
+        buildStatusBar()
+
+        // Content row children: tool rail (60), centre area, right panel (splittable).
+        railView = ThemedView()
+        railView.background = ThemeUI.window
+        railView.translatesAutoresizingMaskIntoConstraints = false
+        contentRow.addSubview(railView)
+        buildToolRail()
+
+        centerArea = ThemedView()
+        centerArea.background = ThemeUI.surfaceAlt
+        centerArea.translatesAutoresizingMaskIntoConstraints = false
 
         canvas = MapCanvasView(session: session)
         canvas.controller = self
-        canvas.onCursorGeo = { [weak self] geo in self?.updateCoordinateLabel(geo) }
+        canvas.onCursorGeo = { [weak self] geo in self?.updatePointerLabel(geo) }
 
         panel = RightPanelView(session: session, settings: settings)
         panel.onLayersChanged = { [weak self] in self?.layersDidChange() }
-        panel.onSessionSelectionChanged = { [weak self] in self?.canvas.needsDisplay = true; self?.updateStatusSummary() }
+        panel.onSessionSelectionChanged = { [weak self] in
+            self?.canvas.needsDisplay = true
+            self?.updateStatusSummary()
+        }
         panel.onStatus = { [weak self] message in self?.showStatus(message) }
+        panel.onOpenSettings = { [weak self] in self?.openSettings(nil) }
+        panel.onOpenPresetBrowser = { [weak self] in self?.showPresetBrowser(nil) }
 
-        splitView = NSSplitView()
-        splitView.isVertical = true
-        splitView.dividerStyle = .thin
-        splitView.delegate = self
-        splitView.translatesAutoresizingMaskIntoConstraints = false
-        splitView.addArrangedSubview(canvas)
-        splitView.addArrangedSubview(panel.root)
-        root.addSubview(splitView)
+        panelSplitter = PanelSplitterView()
+        panelSplitter.controller = self
+        panelSplitter.translatesAutoresizingMaskIntoConstraints = false
+        contentRow.addSubview(centerArea)
+        contentRow.addSubview(panelSplitter)
+        contentRow.addSubview(panel.root)
 
-        statusView = ThemedView()
-        statusView.background = ThemeUI.surface
-        statusView.drawsTopBorder = true
-        statusView.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(statusView)
-
-        coordLabel = NSTextField.label("", size: 11, color: ThemeUI.mutedText)
-        coordLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        coordLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        messageLabel = NSTextField.label("", size: 11, color: ThemeUI.mutedText)
-        messageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        rightStatusLabel = NSTextField.label("", size: 11, color: ThemeUI.mutedText)
-        rightStatusLabel.alignment = .right
-        rightStatusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let statusStack = NSStackView(views: [coordLabel, messageLabel, rightStatusLabel])
-        statusStack.orientation = .horizontal
-        statusStack.spacing = 12
-        statusStack.distribution = .fill
-        statusStack.translatesAutoresizingMaskIntoConstraints = false
-        statusView.addSubview(statusStack)
+        panelWidthConstraint = panel.root.widthAnchor.constraint(equalToConstant: isRightPanelVisible ? CGFloat(settings.workbenchLayout.rightPanelWidth) : 0)
+        centerTrailingToContent = centerArea.trailingAnchor.constraint(equalTo: contentRow.trailingAnchor)
+        panelTrailingToContent = panel.root.trailingAnchor.constraint(equalTo: contentRow.trailingAnchor)
+        centerToSplitter = centerArea.trailingAnchor.constraint(equalTo: panelSplitter.leadingAnchor)
+        splitterToPanel = panel.root.leadingAnchor.constraint(equalTo: panelSplitter.trailingAnchor)
+        panel.root.isHidden = !isRightPanelVisible
+        panelSplitter.isHidden = !isRightPanelVisible
+        if isRightPanelVisible {
+            centerToSplitter.isActive = true
+            splitterToPanel.isActive = true
+            panelTrailingToContent.isActive = true
+        } else {
+            centerTrailingToContent.isActive = true
+            panelTrailingToContent.isActive = true
+        }
 
         NSLayoutConstraint.activate([
-            toolbarView.topAnchor.constraint(equalTo: root.topAnchor),
-            toolbarView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            toolbarView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            toolbarView.heightAnchor.constraint(equalToConstant: 42),
-            splitView.topAnchor.constraint(equalTo: toolbarView.bottomAnchor),
-            splitView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            splitView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            splitView.bottomAnchor.constraint(equalTo: statusView.topAnchor),
-            statusView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            statusView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            statusView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            statusView.heightAnchor.constraint(equalToConstant: 26),
-            statusStack.leadingAnchor.constraint(equalTo: statusView.leadingAnchor, constant: 10),
-            statusStack.trailingAnchor.constraint(equalTo: statusView.trailingAnchor, constant: -10),
-            statusStack.centerYAnchor.constraint(equalTo: statusView.centerYAnchor),
-            coordLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 190),
-            rightStatusLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 170),
-            canvas.widthAnchor.constraint(greaterThanOrEqualToConstant: 320),
-            panel.root.widthAnchor.constraint(greaterThanOrEqualToConstant: 280),
-            panel.root.widthAnchor.constraint(lessThanOrEqualToConstant: 640),
+            railView.topAnchor.constraint(equalTo: contentRow.topAnchor),
+            railView.leadingAnchor.constraint(equalTo: contentRow.leadingAnchor),
+            railView.bottomAnchor.constraint(equalTo: contentRow.bottomAnchor),
+            railView.widthAnchor.constraint(equalToConstant: 60),
+            centerArea.topAnchor.constraint(equalTo: contentRow.topAnchor),
+            centerArea.leadingAnchor.constraint(equalTo: railView.trailingAnchor),
+            centerArea.bottomAnchor.constraint(equalTo: contentRow.bottomAnchor),
+            centerArea.widthAnchor.constraint(greaterThanOrEqualToConstant: 280),
+            panelSplitter.topAnchor.constraint(equalTo: contentRow.topAnchor),
+            panelSplitter.bottomAnchor.constraint(equalTo: contentRow.bottomAnchor),
+            panelSplitter.widthAnchor.constraint(equalToConstant: 6),
+            panel.root.topAnchor.constraint(equalTo: contentRow.topAnchor),
+            panel.root.bottomAnchor.constraint(equalTo: contentRow.bottomAnchor),
+            panelWidthConstraint,
         ])
 
-        buildToolbar()
-        panel.root.isHidden = !isRightPanelVisible
-        let panelWidth = CGFloat(settings.workbenchLayout.rightPanelWidth)
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let sv = self.splitView else { return }
-            let position = sv.bounds.width - (self.isRightPanelVisible ? panelWidth : 0)
-            sv.setPosition(max(320, position), ofDividerAt: 0)
-        }
+        // Toast overlay (bottom-right of the content row).
+        toastStack = NSStackView()
+        toastStack.orientation = .vertical
+        toastStack.alignment = .trailing
+        toastStack.spacing = 8
+        toastStack.translatesAutoresizingMaskIntoConstraints = false
+        contentRow.addSubview(toastStack)
+        NSLayoutConstraint.activate([
+            toastStack.trailingAnchor.constraint(equalTo: contentRow.trailingAnchor, constant: -12),
+            toastStack.bottomAnchor.constraint(equalTo: contentRow.bottomAnchor, constant: -12),
+            toastStack.widthAnchor.constraint(lessThanOrEqualToConstant: 620),
+        ])
+
+        buildCentreArea()
     }
 
-    private func buildToolbar() {
+    private func iconButton(_ icon: String, size: CGFloat, tooltip: String, action: Selector, side: CGFloat = 34) -> NSButton {
+        let button = NSButton()
+        button.isBordered = false
+        button.image = LucideIcon.image(icon, size: size) ?? NSImage(size: NSSize(width: size, height: size))
+        button.imagePosition = .imageOnly
+        button.toolTip = tooltip
+        button.target = self
+        button.action = action
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([button.widthAnchor.constraint(equalToConstant: side), button.heightAnchor.constraint(equalToConstant: side)])
+        return button
+    }
+
+    private func toolbarSeparator() -> NSView {
+        let view = NSView()
+        view.wantsLayer = true
+        view.layer?.backgroundColor = ThemeUI.border.cgColor
+        view.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([view.widthAnchor.constraint(equalToConstant: 1), view.heightAnchor.constraint(equalToConstant: 24)])
+        return view
+    }
+
+    private func buildToolbarRow() {
         let stack = NSStackView()
         stack.orientation = .horizontal
-        stack.spacing = 3
+        stack.spacing = 4
         stack.alignment = .centerY
         stack.translatesAutoresizingMaskIntoConstraints = false
-        toolbarView.addSubview(stack)
+        toolbarRow.addSubview(stack)
 
-        func button(_ title: String, _ tooltip: String, _ action: Selector, toggle: Bool = false) -> NSButton {
-            let b = NSButton(title: title, target: self, action: action)
-            b.bezelStyle = .texturedRounded
-            b.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-            b.toolTip = tooltip
-            b.translatesAutoresizingMaskIntoConstraints = false
-            b.setContentHuggingPriority(.required, for: .horizontal)
-            if toggle {
-                b.setButtonType(.pushOnPushOff)
-            }
+        func tool(_ icon: String, _ tooltip: String, _ action: Selector) -> NSButton {
+            let b = iconButton(icon, size: 18, tooltip: tooltip, action: action)
+            toolbarButtons.append(b)
             return b
         }
-        func separator() -> NSView {
-            let view = NSView()
-            view.wantsLayer = true
-            view.layer?.backgroundColor = ThemeUI.border.cgColor
-            view.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([view.widthAnchor.constraint(equalToConstant: 1), view.heightAnchor.constraint(equalToConstant: 22)])
-            return view
-        }
+        stack.addArrangedSubview(tool("folder-open", L10n.t("Main.Tooltip.Import"), #selector(openDocument(_:))))
+        stack.addArrangedSubview(tool("save", L10n.t("Main.Tooltip.SaveMap"), #selector(saveDocument(_:))))
+        stack.addArrangedSubview(toolbarSeparator())
+        stack.addArrangedSubview(tool("undo-2", L10n.t("Main.Menu.Undo"), #selector(undo(_:))))
+        stack.addArrangedSubview(tool("redo-2", L10n.t("Main.Menu.Redo"), #selector(redo(_:))))
+        stack.addArrangedSubview(toolbarSeparator())
+        stack.addArrangedSubview(tool("search", L10n.t("Main.Menu.FindFeatures"), #selector(focusFeatureSearch(_:))))
+        stack.addArrangedSubview(tool("tags", L10n.t("Main.Menu.EditTags"), #selector(editTagsSelected(_:))))
+        stack.addArrangedSubview(tool("git-fork", L10n.t("Main.Tooltip.CreateRelation"), #selector(createRelationFromSelection(_:))))
+        stack.addArrangedSubview(tool("trash-2", L10n.t("Main.Menu.DeleteSelected"), #selector(deleteSelection(_:))))
+        stack.addArrangedSubview(toolbarSeparator())
+        stack.addArrangedSubview(tool("square", L10n.t("Main.Menu.OrthogonalizeSelected"), #selector(orthogonalize(_:))))
+        stack.addArrangedSubview(tool("circle", L10n.t("Main.Align.Circle"), #selector(alignCircle(_:))))
+        stack.addArrangedSubview(tool("spline", L10n.t("Main.Align.Line"), #selector(alignLine(_:))))
+        stack.addArrangedSubview(tool("align-horizontal-distribute-center", L10n.t("Main.Align.Distribute"), #selector(distribute(_:))))
+        stack.addArrangedSubview(tool("flip-horizontal", L10n.t("Main.Align.Mirror"), #selector(mirror(_:))))
+        stack.addArrangedSubview(tool("circle-plus", L10n.t("Main.Align.CreateCircle"), #selector(createCircle(_:))))
+        stack.addArrangedSubview(toolbarSeparator())
+        stack.addArrangedSubview(tool("download", L10n.t("Osm.Download.Title"), #selector(showDownloadDialog(_:))))
+        stack.addArrangedSubview(tool("upload", L10n.t("Osm.Upload.Title"), #selector(uploadOsmData(_:))))
 
-        stack.addArrangedSubview(button("Open", L10n.t("Main.Tooltip.Import"), #selector(openDocument(_:))))
-        stack.addArrangedSubview(button("Save", L10n.t("Main.Tooltip.SaveMap"), #selector(saveDocument(_:))))
-        stack.addArrangedSubview(separator())
-        stack.addArrangedSubview(button("Undo", L10n.t("Main.Menu.Undo"), #selector(undo(_:))))
-        stack.addArrangedSubview(button("Redo", L10n.t("Main.Menu.Redo"), #selector(redo(_:))))
-        stack.addArrangedSubview(separator())
-        let select = button("Select", "Select (S)", #selector(selectTool(_:)), toggle: true)
-        let box = button("Box", "Box select (V)", #selector(boxSelectTool(_:)), toggle: true)
-        let line = button("Line", "Draw line (A, double-click/Enter to finish)", #selector(drawLineTool(_:)), toggle: true)
-        let area = button("Area", "Draw area (closes on first vertex or Enter)", #selector(drawAreaTool(_:)), toggle: true)
-        let point = button("Point", "Add point", #selector(addPointTool(_:)), toggle: true)
-        let move = button("Move", "Move mode (M) — or drag a selected feature", #selector(moveTool(_:)), toggle: true)
-        let rotate = button("Rotate", "Rotate mode (R) — drag around selection", #selector(rotateTool(_:)), toggle: true)
-        toolButtons[.select] = select
-        toolButtons[.boxSelect] = box
-        toolButtons[.drawLine] = line
-        toolButtons[.drawArea] = area
-        toolButtons[.addPoint] = point
-        toolButtons[.move] = move
-        toolButtons[.rotate] = rotate
-        for b in [select, box, line, area, point, move, rotate] { stack.addArrangedSubview(b) }
-        stack.addArrangedSubview(separator())
-        stack.addArrangedSubview(button("Delete", L10n.t("Main.Menu.DeleteSelected"), #selector(deleteSelection(_:))))
-        stack.addArrangedSubview(separator())
-        stack.addArrangedSubview(button("⤢-", "Zoom out (-)", #selector(zoomOut(_:))))
-        stack.addArrangedSubview(button("⤢+", "Zoom in (+)", #selector(zoomIn(_:))))
-        stack.addArrangedSubview(button("Fit", L10n.t("Main.Menu.FitData"), #selector(fitToData(_:))))
-        stack.addArrangedSubview(separator())
-        stack.addArrangedSubview(button("OSM ⭳", L10n.t("Osm.Download.Title"), #selector(showDownloadDialog(_:))))
-        stack.addArrangedSubview(button("⚙", L10n.t("Common.Settings"), #selector(openSettings(_:))))
-        select.state = .on
-
+        activeLayerLabel = NSTextField.label("", size: 11, color: ThemeUI.mutedText)
+        activeLayerLabel.lineBreakMode = .byTruncatingTail
+        modeStatusLabel = NSTextField.label("", size: 11, color: ThemeUI.mutedText)
+        modeStatusLabel.alignment = .right
+        modeStatusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        stack.addArrangedSubview(activeLayerLabel)
+        stack.addArrangedSubview(modeStatusLabel)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: toolbarView.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: toolbarView.trailingAnchor, constant: -8),
-            stack.centerYAnchor.constraint(equalTo: toolbarView.centerYAnchor),
-            stack.topAnchor.constraint(greaterThanOrEqualTo: toolbarView.topAnchor, constant: 4),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: toolbarView.bottomAnchor, constant: -4),
+            stack.leadingAnchor.constraint(equalTo: toolbarRow.leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: toolbarRow.trailingAnchor, constant: -10),
+            stack.centerYAnchor.constraint(equalTo: toolbarRow.centerYAnchor),
+            activeLayerLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 80),
+            modeStatusLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+        ])
+        activeLayerLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    }
+
+    private func buildToolRail() {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.spacing = 4
+        stack.alignment = .centerX
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        railView.addSubview(stack)
+
+        func rail(_ icon: String, _ tooltip: String, _ action: Selector, mode: EditorMode?) -> ActiveHighlightButton {
+            let b = ActiveHighlightButton()
+            b.isBordered = false
+            b.image = LucideIcon.image(icon, size: 21)
+            b.imagePosition = .imageOnly
+            b.toolTip = tooltip
+            b.target = self
+            b.action = action
+            b.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([b.widthAnchor.constraint(equalToConstant: 44), b.heightAnchor.constraint(equalToConstant: 44)])
+            railOrder.append(b)
+            if let mode = mode { railButtons[mode] = b }
+            return b
+        }
+        stack.addArrangedSubview(rail("hand", L10n.t("Main.Tooltip.Pan"), #selector(panTool(_:)), mode: .pan))
+        stack.addArrangedSubview(rail("mouse-pointer-2", L10n.t("Main.Tooltip.Select"), #selector(selectTool(_:)), mode: .select))
+        stack.addArrangedSubview(rail("lasso-select", L10n.t("Main.Tooltip.BoxSelect"), #selector(boxSelectTool(_:)), mode: .boxSelect))
+        stack.addArrangedSubview(rail("pen-line", L10n.t("Main.Tooltip.DrawLine"), #selector(drawLineTool(_:)), mode: .drawLine))
+        stack.addArrangedSubview(rail("pen-tool", L10n.t("Main.Tooltip.Pen"), #selector(penTool(_:)), mode: nil))
+        stack.addArrangedSubview(rail("building-2", L10n.t("Main.Tooltip.Building"), #selector(buildingTool(_:)), mode: nil))
+        stack.addArrangedSubview(rail("wand-sparkles", L10n.t("Main.Tooltip.MagicWand"), #selector(magicWandTool(_:)), mode: nil))
+        stack.addArrangedSubview(rail("paintbrush", L10n.t("Main.Tooltip.QuickSelect"), #selector(quickSelectTool(_:)), mode: nil))
+        stack.addArrangedSubview(rail("map-pin-plus", L10n.t("Main.Tooltip.AddNode"), #selector(addPointAtCenterAction(_:)), mode: nil))
+        stack.addArrangedSubview(rail("eye-off", L10n.t("Main.Tooltip.HideSelected"), #selector(hideSelected(_:)), mode: nil))
+        stack.addArrangedSubview(rail("spline", L10n.t("Main.Mode.Extrude"), #selector(extrudeTool(_:)), mode: nil))
+        stack.addArrangedSubview(rail("undo-2", L10n.t("Osm.Revert.Title") == "Osm.Revert.Title" ? "Revert OSM changeset" : L10n.t("Osm.Revert.Title"), #selector(revertOsmChangeset(_:)), mode: nil))
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: railView.topAnchor, constant: 4),
+            stack.centerXAnchor.constraint(equalTo: railView.centerXAnchor),
         ])
     }
+
+    private func buildCentreArea() {
+        // Zoom row: "Zoom:" + read-only zoom box (48) + "+" / "-" buttons (28x22).
+        let zoomLabel = NSTextField.label(L10n.t("Main.Zoom"), size: 12, color: ThemeUI.text)
+        zoomField = NSTextField(string: "2")
+        zoomField.translatesAutoresizingMaskIntoConstraints = false
+        zoomField.alignment = .center
+        zoomField.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        zoomField.isEditable = false
+        zoomField.isSelectable = false
+        zoomField.isBezeled = true
+        zoomField.bezelStyle = .squareBezel
+        let plusButton = NSButton(title: "+", target: self, action: #selector(zoomIn(_:)))
+        plusButton.bezelStyle = .rounded
+        plusButton.translatesAutoresizingMaskIntoConstraints = false
+        let minusButton = NSButton(title: "-", target: self, action: #selector(zoomOut(_:)))
+        minusButton.bezelStyle = .rounded
+        minusButton.translatesAutoresizingMaskIntoConstraints = false
+        let zoomRow = NSStackView(views: [zoomLabel, zoomField, plusButton, minusButton])
+        zoomRow.orientation = .horizontal
+        zoomRow.spacing = 6
+        zoomRow.alignment = .centerY
+        zoomRow.translatesAutoresizingMaskIntoConstraints = false
+        centerArea.addSubview(zoomRow)
+
+        // Map viewport inside a 1px border, margin 6, map background.
+        viewportFrame = ThemedView()
+        viewportFrame.background = ThemeUI.mapBackground
+        viewportFrame.drawsBorder = true
+        viewportFrame.cornerRadius = 0
+        viewportFrame.translatesAutoresizingMaskIntoConstraints = false
+        centerArea.addSubview(viewportFrame)
+        canvas.translatesAutoresizingMaskIntoConstraints = false
+        viewportFrame.addSubview(canvas)
+
+        NSLayoutConstraint.activate([
+            zoomRow.topAnchor.constraint(equalTo: centerArea.topAnchor, constant: 4),
+            zoomRow.leadingAnchor.constraint(equalTo: centerArea.leadingAnchor, constant: 6),
+            zoomRow.trailingAnchor.constraint(lessThanOrEqualTo: centerArea.trailingAnchor, constant: -6),
+            zoomField.widthAnchor.constraint(equalToConstant: 48),
+            zoomField.heightAnchor.constraint(equalToConstant: 22),
+            plusButton.widthAnchor.constraint(equalToConstant: 28),
+            plusButton.heightAnchor.constraint(equalToConstant: 22),
+            minusButton.widthAnchor.constraint(equalToConstant: 28),
+            minusButton.heightAnchor.constraint(equalToConstant: 22),
+            viewportFrame.topAnchor.constraint(equalTo: zoomRow.bottomAnchor, constant: 4),
+            viewportFrame.leadingAnchor.constraint(equalTo: centerArea.leadingAnchor, constant: 6),
+            viewportFrame.trailingAnchor.constraint(equalTo: centerArea.trailingAnchor, constant: -6),
+            viewportFrame.bottomAnchor.constraint(equalTo: centerArea.bottomAnchor, constant: -6),
+            canvas.topAnchor.constraint(equalTo: viewportFrame.topAnchor, constant: 1),
+            canvas.leadingAnchor.constraint(equalTo: viewportFrame.leadingAnchor, constant: 1),
+            canvas.trailingAnchor.constraint(equalTo: viewportFrame.trailingAnchor, constant: -1),
+            canvas.bottomAnchor.constraint(equalTo: viewportFrame.bottomAnchor, constant: -1),
+        ])
+    }
+
+    private func buildStatusBar() {
+        docStatusLabel = NSTextField.label("", size: 11, color: ThemeUI.text)
+        docStatusLabel.lineBreakMode = .byTruncatingTail
+        docStatusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        measurementLabel = NSTextField.label("", size: 11, color: ThemeUI.mutedText)
+        measurementLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        pointerLabel = NSTextField.label("", size: 11, color: ThemeUI.mutedText)
+        pointerLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        pointerLabel.alignment = .right
+        pointerLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        selectionCountLabel = NSTextField.label("", size: 11, color: ThemeUI.mutedText)
+        selectionCountLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        togglePanelButton = iconButton("panel-right", size: 15, tooltip: L10n.t("Main.Menu.TogglePanels"), action: #selector(toggleRightPanel(_:)), side: 22)
+        NSLayoutConstraint.activate([togglePanelButton.widthAnchor.constraint(equalToConstant: 26), togglePanelButton.heightAnchor.constraint(equalToConstant: 22)])
+        let stack = NSStackView(views: [docStatusLabel, measurementLabel, pointerLabel, selectionCountLabel, togglePanelButton])
+        stack.orientation = .horizontal
+        stack.spacing = 12
+        stack.alignment = .centerY
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        statusBar.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: statusBar.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: statusBar.trailingAnchor, constant: -8),
+            stack.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor),
+            pointerLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 210),
+            selectionCountLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 34),
+            measurementLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 0),
+        ])
+    }
+
+    // MARK: - Wiring
 
     private func wireSession() {
         session.onChange = { [weak self] in self?.sessionDidChange() }
@@ -270,12 +523,34 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         settings.imageLayers.filter { $0.kind == .raster && !$0.isReferenceImage && $0.isVisible }
     }
 
+    var tilePerformanceMode: TilePerformanceMode { settings.tilePerformanceMode }
+
+    /// Per-source worker limits: 2 for the OSM volunteer server, otherwise 4 (MemorySaver) or 8 (Responsive).
+    func tileWorkerCount(for layer: MapImageLayer) -> Int {
+        guard let service = tileService(for: layer) else { return 4 }
+        if service.source.containsOpenStreetMap { return 2 }
+        return settings.tilePerformanceMode == .memorySaver ? 4 : 8
+    }
+
+    /// Attribution lines (joined by " | ") of the visible raster layers, top-most first.
+    func canvasAttributionText() -> String {
+        var parts: [String] = []
+        for layer in visibleRasterLayers() where layer.isVisible && layer.opacity > 0 {
+            if let preset = settings.getSourceForLayer(layer), !preset.attributionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !parts.contains(preset.attributionText) { parts.append(preset.attributionText) }
+            }
+        }
+        return parts.joined(separator: " | ")
+    }
+
     private func layersDidChange() {
-        canvas.dataLayerVisible = settings.imageLayers.first(where: { $0.kind == .data })?.isVisible ?? true
-        canvas.dataLayerOpacity = settings.imageLayers.first(where: { $0.kind == .data })?.opacity ?? 1.0
+        let dataEntry = settings.imageLayers.first(where: { $0.kind == .data })
+        canvas.dataLayerVisible = dataEntry?.isVisible ?? true
+        canvas.dataLayerOpacity = dataEntry?.opacity ?? 1.0
         rebuildTileServices()
         AppSettingsService.save(settings)
         canvas.needsDisplay = true
+        updateActiveLayerLabel()
     }
 
     /// Keeps a single `Kind == .data` entry in `settings.imageLayers` in sync with the document.
@@ -296,25 +571,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         canvas.dataLayerVisible = entry.isVisible
         canvas.dataLayerOpacity = entry.opacity
         for docLayer in session.document.dataLayers { docLayer.isVisible = entry.isVisible }
+        updateActiveLayerLabel()
     }
 
     // MARK: - Session notifications
 
     private func sessionDidChange() {
-        panel.reloadFeatures()
         panel.reloadTags()
+        panel.reloadFeatures()
         canvas.needsDisplay = true
         updateWindowTitle()
         updateStatusSummary()
     }
 
     func canvasViewportDidChange() {
+        updateZoomUI()
         updateStatusSummary()
+        updateDocumentStatus()
     }
 
     func canvasGeometryDidChange() {
-        panel.reloadFeatures()
         panel.reloadTags()
+        panel.reloadFeatures()
         updateWindowTitle()
         updateStatusSummary()
     }
@@ -324,9 +602,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     }
 
     func selectionDidChangeExternally() {
-        panel.reloadFeatures()
         panel.reloadTags()
+        panel.reloadFeatures()
         updateStatusSummary()
+    }
+
+    private func updateZoomUI() {
+        zoomField?.stringValue = String(canvas.zoom)
+    }
+
+    private func updateActiveLayerLabel() {
+        let name = settings.getActiveLayer()?.name ?? settings.getActiveSource().name
+        activeLayerLabel?.stringValue = name
     }
 
     private func updateWindowTitle() {
@@ -335,54 +622,87 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         window?.isDocumentEdited = session.isDirty
     }
 
+    private func updateDocumentStatus(_ explicit: String? = nil) {
+        let name = session.document.name
+        let count = session.activeLayer.features.count
+        var text: String
+        if let explicit = explicit {
+            text = explicit
+            lastDocumentStatus = explicit
+        } else if !lastDocumentStatus.isEmpty {
+            text = lastDocumentStatus
+        } else {
+            text = "\(name): \(count) features"
+        }
+        docStatusLabel?.stringValue = text
+    }
+
     private func updateStatusSummary() {
         let selected = session.selectedFeatures
-        var parts: [String] = ["z\(canvas.zoom)"]
-        parts.append("\(session.activeLayer.features.count) features")
-        if !selected.isEmpty {
-            var length = 0.0
-            var area = 0.0
-            for feature in selected {
-                switch feature.geometryType {
-                case .lineString: length += feature.parts.reduce(0) { $0 + GeoMeasurement.lengthMeters($1) }
-                case .polygon:
-                    for part in feature.parts { length += GeoMeasurement.lengthMeters(part) }
-                    if let outer = feature.parts.first, outer.count >= 3 {
-                        var total = GeoMeasurement.areaSquareMeters(outer)
-                        for hole in feature.parts.dropFirst() { total -= GeoMeasurement.areaSquareMeters(hole) }
-                        area += max(0, total)
-                    }
-                default: break
+        var length = 0.0
+        var area = 0.0
+        for feature in selected {
+            switch feature.geometryType {
+            case .lineString: length += feature.parts.reduce(0) { $0 + GeoMeasurement.lengthMeters($1) }
+            case .polygon:
+                for part in feature.parts { length += GeoMeasurement.lengthMeters(part) }
+                if let outer = feature.parts.first, outer.count >= 3 {
+                    var total = GeoMeasurement.areaSquareMeters(outer)
+                    for hole in feature.parts.dropFirst() { total -= GeoMeasurement.areaSquareMeters(hole) }
+                    area += max(0, total)
                 }
+            default: break
             }
-            if area > 0 { parts.append("area \(GeoMeasurement.formatArea(area))") }
-            if length > 0 { parts.append("length \(GeoMeasurement.formatLength(length))") }
-            parts.append("\(selected.count) selected")
         }
-        if !keyCommandBuffer.isEmpty { parts.append("command \(keyCommandBuffer)") }
-        rightStatusLabel.stringValue = parts.joined(separator: " · ")
+        var parts: [String] = []
+        if area > 0 { parts.append(GeoMeasurement.formatArea(area)) }
+        if length > 0 { parts.append(GeoMeasurement.formatLength(length)) }
+        if !keyCommandBuffer.isEmpty { parts.append(", command \(keyCommandBuffer)") }
+        measurementLabel?.stringValue = parts.joined(separator: " · ")
+        selectionCountLabel?.stringValue = "#\(selected.count)"
+        updateDocumentStatus()
     }
 
     private func showStatus(_ message: String) {
-        messageLabel.stringValue = message
+        lastDocumentStatus = message
+        docStatusLabel?.stringValue = message
     }
 
-    private func updateCoordinateLabel(_ geo: GeoPoint?) {
+    private func updatePointerLabel(_ geo: GeoPoint?) {
         currentHoverGeo = geo
-        if let geo = geo, geo.isValid {
-            coordLabel.stringValue = CoordinateDisplayFormatter.format(geo)
-        } else {
-            coordLabel.stringValue = ""
+        guard let geo = geo, geo.isValid else {
+            pointerLabel?.stringValue = ""
+            return
         }
+        pointerLabel?.stringValue = String(format: "Lat %.6f  Lon %.6f", geo.latitude, geo.longitude)
     }
 
-    private func setMode(_ mode: EditorMode) {
+    // MARK: - Mode handling
+
+    private func setMode(_ mode: EditorMode, silent: Bool = false) {
         canvas.mode = mode
-        for (candidate, button) in toolButtons {
-            button.state = candidate == mode ? .on : .off
+        for (candidate, button) in railButtons {
+            button.isActive = candidate == mode
         }
+        // Select-family modes highlight the Select rail button, matching the original mapping.
+        if [.move, .rotate].contains(mode) {
+            railButtons[.select]?.isActive = true
+        }
+        let key: String
+        switch mode {
+        case .pan: key = "Main.Mode.Pan"
+        case .select: key = "Main.Mode.Select"
+        case .boxSelect: key = "Main.Mode.BoxSelect"
+        case .drawLine: key = "Main.Tooltip.DrawLine"
+        case .drawArea: key = "Main.Tooltip.DrawLine"
+        case .addPoint: key = "Main.Tooltip.AddNode"
+        case .move: key = "Main.Mode.Move"
+        case .rotate: key = "Main.Mode.Rotate"
+        }
+        let text = L10n.t(key)
+        modeStatusLabel.stringValue = text == key ? "" : text
+        if !silent { window?.makeFirstResponder(canvas) }
         canvas.needsDisplay = true
-        window?.makeFirstResponder(canvas)
     }
 
     // MARK: - Menu actions: File
@@ -396,9 +716,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             self.canvas.centerLat = 20
             self.canvas.centerLon = 0
             self.canvas.zoom = 2
+            self.canvas.clearTileCaches()
             self.canvas.needsDisplay = true
             self.panel.refreshAll()
             self.updateWindowTitle()
+            self.updateZoomUI()
             self.showStatus("New map")
         }
     }
@@ -443,9 +765,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             switch result {
             case .success(let document):
                 self.adoptDocument(document)
-                self.showStatus("Imported \(document.features.count) features from \(document.name)")
+                let message = "Imported \(document.features.count) features from \(document.name)"
+                self.showStatus(message)
+                self.showToast(title: nil, message: message, isError: false)
             case .failure(let error):
                 self.showStatus("Import failed")
+                self.showToast(title: "Import failed", message: error.localizedDescription, isError: true)
                 Alerts.showError(on: self.window, title: "Import failed", message: error.localizedDescription)
             }
         })
@@ -454,8 +779,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private func adoptDocument(_ document: MapDocument) {
         session.setDocument(document)
         syncDataLayerEntry()
-        canvas.mode = .select
-        setMode(.select)
+        setMode(.select, silent: true)
         panel.refreshAll()
         let bounds = document.bounds
         if bounds.isValid {
@@ -463,6 +787,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         }
         canvas.needsDisplay = true
         updateWindowTitle()
+        updateZoomUI()
         updateStatusSummary()
     }
 
@@ -501,7 +826,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private func performSave(to path: String) {
         let snapshot = session.document.createSnapshot()
         let backup = settings.keepBackupFileOnSave
-        showStatus("Saving…")
+        showStatus("Saving \(URL(fileURLWithPath: path).lastPathComponent)…")
         SpatialDataService.save(document: snapshot, to: path, backup: backup) { [weak self] result in
             guard let self = self else { return }
             switch result {
@@ -518,10 +843,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
                 self.updateWindowTitle()
                 self.showStatus("Saved \(path)")
                 if self.settings.notifyOnEverySave {
-                    self.showStatus(L10n.f("Notification.Saved.Title") == "Notification.Saved.Title" ? "Saved \(url.lastPathComponent)" : "Saved")
+                    self.showToast(title: "Saved", message: url.lastPathComponent, isError: false)
                 }
             case .failure(let error):
                 self.showStatus("Save failed")
+                self.showToast(title: "Save failed", message: error.localizedDescription, isError: true)
                 Alerts.showError(on: self.window, title: "Save failed", message: error.localizedDescription)
             }
         }
@@ -539,10 +865,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             SpatialDataService.save(document: snapshot, to: url.path) { result in
                 switch result {
                 case .success: self.showStatus("Exported \(url.lastPathComponent)")
-                case .failure(let error): Alerts.showError(on: self.window, title: "Export failed", message: error.localizedDescription)
+                case .failure(let error):
+                    self.showToast(title: "Export failed", message: error.localizedDescription, isError: true)
                 }
             }
         }
+    }
+
+    @objc func uploadOsmData(_ sender: Any?) {
+        showStatus("OSM upload is not included in this beta build")
+        showToast(title: L10n.t("Osm.Upload.Title"), message: "Uploading changes to OpenStreetMap is planned for a later version.", isError: false)
     }
 
     @objc func showDownloadDialog(_ sender: Any?) {
@@ -585,7 +917,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
                 guard let self = self else { return }
                 if let error = error {
                     self.showStatus("OSM download failed")
-                    Alerts.showError(on: self.window, title: L10n.t("Osm.Download.Title"), message: error.localizedDescription)
+                    self.showToast(title: L10n.t("Osm.Download.Title"), message: error.localizedDescription, isError: true)
                     return
                 }
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -597,7 +929,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
                     default: message = "The OSM server returned HTTP \(status). Try again later."
                     }
                     self.showStatus("OSM download failed")
-                    Alerts.showError(on: self.window, title: L10n.t("Osm.Download.Title"), message: message)
+                    self.showToast(title: L10n.t("Osm.Download.Title"), message: message, isError: true)
                     return
                 }
                 do {
@@ -609,10 +941,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
                     self.confirmDiscardIfNeeded {
                         self.adoptDocument(document)
                         self.canvas.fit(to: bounds)
-                        self.showStatus("Downloaded \(document.features.count) features")
+                        let message = "Downloaded \(document.features.count) features"
+                        self.showStatus(message)
+                        self.showToast(title: L10n.t("Osm.Download.Title"), message: message, isError: false)
                     }
                 } catch {
-                    Alerts.showError(on: self.window, title: L10n.t("Osm.Download.Title"), message: error.localizedDescription)
+                    self.showToast(title: L10n.t("Osm.Download.Title"), message: error.localizedDescription, isError: true)
                 }
             }
         }
@@ -644,6 +978,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     @objc func showAllFeaturesAction(_ sender: Any?) { session.showAllFeatures() }
     @objc func selectAllFeatures(_ sender: Any?) { session.selectAll() }
 
+    @objc func focusFeatureSearch(_ sender: Any?) {
+        if !isRightPanelVisible { toggleRightPanel(nil) }
+        panel.focusFeatureSearch()
+    }
+
+    @objc func editTagsSelected(_ sender: Any?) {
+        if !isRightPanelVisible { toggleRightPanel(nil) }
+        panel.focusTagEditor()
+    }
+
+    @objc func createRelationFromSelection(_ sender: Any?) {
+        showStatus("Relation editing is not implemented in this build")
+    }
+
     // MARK: - Menu actions: View
 
     @objc func zoomIn(_ sender: Any?) { canvas.zoomIn() }
@@ -660,13 +1008,43 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     @objc func toggleRightPanel(_ sender: Any?) {
         isRightPanelVisible.toggle()
-        panel.root.isHidden = !isRightPanelVisible
         settings.workbenchLayout.isRightPanelVisible = isRightPanelVisible
+        panel.root.isHidden = !isRightPanelVisible
+        panelSplitter.isHidden = !isRightPanelVisible
+        centerToSplitter.isActive = false
+        splitterToPanel.isActive = false
+        centerTrailingToContent.isActive = false
+        panelTrailingToContent.isActive = false
         if isRightPanelVisible {
-            let width = CGFloat(settings.workbenchLayout.rightPanelWidth)
-            splitView.setPosition(max(320, splitView.bounds.width - width), ofDividerAt: 0)
+            centerToSplitter.isActive = true
+            splitterToPanel.isActive = true
+            panelTrailingToContent.isActive = true
+            panelWidthConstraint.constant = CGFloat(settings.workbenchLayout.rightPanelWidth)
+        } else {
+            panelWidthConstraint.constant = 0
+            centerTrailingToContent.isActive = true
+            panelTrailingToContent.isActive = true
         }
+        viewportFrame.needsDisplay = true
         canvas.needsDisplay = true
+        canvasViewportDidChange()
+    }
+
+    var currentPanelWidth: CGFloat {
+        settings.workbenchLayout.rightPanelWidth
+    }
+
+    func setPanelWidth(_ width: CGFloat) {
+        let clamped = min(max(width, CGFloat(WorkbenchLayoutSettings.minRightPanelWidth)), CGFloat(WorkbenchLayoutSettings.maxRightPanelWidth))
+        settings.workbenchLayout.rightPanelWidth = Double(clamped)
+        panelWidthConstraint.constant = clamped
+        panelSplitter.needsDisplay = true
+        canvas.needsDisplay = true
+    }
+
+    func panelWidthDidFinishChanging() {
+        AppSettingsService.save(settings)
+        updateStatusSummary()
     }
 
     @objc func rotateImageryOrder(_ sender: Any?) {
@@ -680,13 +1058,34 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     // MARK: - Tools
 
+    @objc func panTool(_ sender: Any?) { setMode(.pan) }
     @objc func selectTool(_ sender: Any?) { setMode(.select) }
     @objc func boxSelectTool(_ sender: Any?) { setMode(.boxSelect) }
-    @objc func drawLineTool(_ sender: Any?) { setMode(.drawLine); showStatus("Draw line: click to add vertices, double-click or Enter to finish, Esc cancels.") }
-    @objc func drawAreaTool(_ sender: Any?) { setMode(.drawArea); showStatus("Draw area: click around the outline; click the first vertex or press Enter to close.") }
+    @objc func drawLineTool(_ sender: Any?) {
+        setMode(.drawLine)
+        showStatus("Draw line: click to add vertices, click the first vertex to close, double-click or Enter to finish, Esc cancels.")
+    }
+    @objc func drawAreaTool(_ sender: Any?) { drawLineTool(nil) }
     @objc func addPointTool(_ sender: Any?) { setMode(.addPoint); showStatus("Add point: click on the map to place a node.") }
     @objc func moveTool(_ sender: Any?) { setMode(.move); showStatus("Move mode: drag selected features to move them.") }
     @objc func rotateTool(_ sender: Any?) { setMode(.rotate); showStatus("Rotate mode: select features, then drag around them to rotate.") }
+
+    @objc func addPointAtCenterAction(_ sender: Any?) {
+        let center = GeoPoint(longitude: canvas.centerLon, latitude: canvas.centerLat)
+        let docCenter = canvas.displayTransform.displayToDocument(center)
+        session.addPointFeature(at: docCenter)
+        showStatus("Added point at map center")
+    }
+
+    private func notAvailable(_ feature: String) {
+        showStatus("\(feature) is not implemented in this build")
+    }
+    @objc func penTool(_ sender: Any?) { notAvailable("Pen tool") }
+    @objc func buildingTool(_ sender: Any?) { notAvailable("Building tool") }
+    @objc func magicWandTool(_ sender: Any?) { notAvailable("Magic wand") }
+    @objc func quickSelectTool(_ sender: Any?) { notAvailable("Quick select") }
+    @objc func extrudeTool(_ sender: Any?) { notAvailable("Extrude mode") }
+    @objc func revertOsmChangeset(_ sender: Any?) { notAvailable("OSM revert") }
 
     @objc func orthogonalize(_ sender: Any?) { session.orthogonalizeSelected(); showStatus("Orthogonalized selection") }
     @objc func alignCircle(_ sender: Any?) { session.alignSelectedInCircle(); showStatus("Aligned vertices in circle") }
@@ -699,7 +1098,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     @objc func simplify(_ sender: Any?) { session.simplifySelected(); showStatus("Simplified selection") }
     @objc func reverseLines(_ sender: Any?) { session.reverseSelected(); showStatus("Reversed selection") }
 
-    // MARK: - Settings / Help
+    // MARK: - Settings / Help / dialogs
 
     @objc func openSettings(_ sender: Any?) {
         guard settingsController == nil, let window = window else { return }
@@ -720,13 +1119,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     }
 
     private func applyUpdatedSettings(_ updated: AppSettings) {
-        // Keep runtime-only data layer bookkeeping consistent with the edited values.
         settings = updated
         AppSettingsService.ensureDefaults(settings)
         LocalizationService.shared.applyLanguage(settings.languageId)
         ThemeService.shared.applyTheme(settings.themeId)
-        let saved = AppSettingsService.saveReturningError(settings)
-        if let error = saved {
+        if let error = AppSettingsService.saveReturningError(settings) {
             Alerts.showError(on: window, title: L10n.t("Common.Error"), message: error.localizedDescription)
         }
         applySettingsToCanvas()
@@ -736,21 +1133,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         canvas.clearTileCaches()
         updateWindowTitle()
         updateStatusSummary()
+        updateActiveLayerLabel()
         showStatus("Settings saved")
     }
 
     private func applyThemeToUI() {
+        ThemeUI.applyWindowAppearance(to: window)
         window?.backgroundColor = ThemeUI.window
-        (window?.contentView as? ThemedView)?.background = ThemeUI.window
-        (window?.contentView as? ThemedView)?.needsDisplay = true
-        toolbarView.background = ThemeUI.surface
-        toolbarView.needsDisplay = true
-        statusView.background = ThemeUI.surface
-        statusView.needsDisplay = true
-        coordLabel.textColor = ThemeUI.mutedText
-        messageLabel.textColor = ThemeUI.mutedText
-        rightStatusLabel.textColor = ThemeUI.mutedText
-        panel.root.background = ThemeUI.surface
+        for view in [rootView, toolbarRow, contentRow, railView] { view?.background = ThemeUI.window; view?.needsDisplay = true }
+        centerArea?.background = ThemeUI.surfaceAlt
+        centerArea?.needsDisplay = true
+        viewportFrame?.background = ThemeUI.mapBackground
+        viewportFrame?.needsDisplay = true
+        statusBar?.background = ThemeUI.surface
+        statusBar?.needsDisplay = true
+        docStatusLabel?.textColor = ThemeUI.text
+        for label in [measurementLabel, pointerLabel, selectionCountLabel, activeLayerLabel, modeStatusLabel] { label?.textColor = ThemeUI.mutedText }
+        panel.root.background = ThemeUI.window
         panel.root.needsDisplay = true
         canvas.needsDisplay = true
     }
@@ -765,14 +1164,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         } else {
             alert.runModal()
         }
-    }
-
-    @objc func showPresetBrowser(_ sender: Any?) {
-        if presetBrowserController == nil {
-            presetBrowserController = PresetBrowserWindowController(session: session)
-        }
-        presetBrowserController?.showWindow(nil)
-        presetBrowserController?.window?.makeKeyAndOrderFront(nil)
     }
 
     @objc func showDataValidator(_ sender: Any?) {
@@ -795,7 +1186,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             let center = bounds.center
             canvas.centerLat = center.latitude
             canvas.centerLon = center.longitude
-            canvas.needsDisplay = true
             canvas.zoom = max(canvas.zoom, 16)
             canvas.needsDisplay = true
             canvasViewportDidChange()
@@ -803,10 +1193,62 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         window?.makeFirstResponder(canvas)
     }
 
+    @objc func showPresetBrowser(_ sender: Any?) {
+        if presetBrowserController == nil {
+            presetBrowserController = PresetBrowserWindowController(session: session)
+        }
+        presetBrowserController?.showWindow(nil)
+        presetBrowserController?.window?.makeKeyAndOrderFront(nil)
+    }
+
     @objc func showHelp(_ sender: Any?) {
         if helpController == nil { helpController = HelpWindowController() }
         helpController?.showWindow(nil)
         helpController?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: - Toasts (bottom-right overlay, max 4)
+
+    func showToast(title: String?, message: String, isError: Bool, duration: TimeInterval? = nil) {
+        let toast = ThemedView()
+        toast.background = ThemeUI.surface
+        toast.drawsBorder = true
+        toast.cornerRadius = 3
+        toast.translatesAutoresizingMaskIntoConstraints = false
+        let label = NSTextField(wrappingLabelWithString: "")
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = NSFont.systemFont(ofSize: 12)
+        label.textColor = isError ? ThemeUI.error : ThemeUI.text
+        label.maximumNumberOfLines = 0
+        if let title = title, !title.isEmpty {
+            let attributed = NSMutableAttributedString(string: title + "\n", attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: isError ? ThemeUI.error : ThemeUI.text])
+            attributed.append(NSAttributedString(string: message, attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: isError ? ThemeUI.error : ThemeUI.text]))
+            label.attributedStringValue = attributed
+        } else {
+            label.stringValue = message
+        }
+        toast.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: toast.topAnchor, constant: 8),
+            label.bottomAnchor.constraint(equalTo: toast.bottomAnchor, constant: -8),
+            label.leadingAnchor.constraint(equalTo: toast.leadingAnchor, constant: 12),
+            label.trailingAnchor.constraint(equalTo: toast.trailingAnchor, constant: -12),
+            toast.widthAnchor.constraint(lessThanOrEqualToConstant: 620),
+        ])
+        toasts.append(toast)
+        toastStack.addArrangedSubview(toast)
+        while toasts.count > 4 {
+            let oldest = toasts.removeFirst()
+            toastStack.removeArrangedSubview(oldest)
+            oldest.removeFromSuperview()
+        }
+        let lifetime = duration ?? (isError ? 30 : 6)
+        DispatchQueue.main.asyncAfter(deadline: .now() + lifetime) { [weak self, weak toast] in
+            guard let self = self, let toast = toast else { return }
+            self.toasts.removeAll { $0 === toast }
+            self.toastStack.removeArrangedSubview(toast)
+            toast.removeFromSuperview()
+        }
     }
 
     // MARK: - Canvas keyboard handling
@@ -827,7 +1269,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             }
             if session.isDrafting {
                 session.cancelDraft()
-                canvas.needsDisplay = true
+                setMode(.select)
                 return true
             }
             setMode(.select)
@@ -869,7 +1311,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             canvas.zoomOut()
             return true
         case 114: // Help/Insert key
-            addPointAtCenter()
+            addPointAtCenterAction(nil)
             return true
         default:
             break
@@ -929,22 +1371,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         case "-", "_": canvas.zoomOut(); return true
         case "`": rotateImageryOrder(nil); return true
         case "w":
-            showStatus("Wand / quick-select tools are not implemented in this build")
+            notAvailable("Magic wand / quick-select")
             return true
         case "p", "c", "j":
-            showStatus("Topology tool '\(chars.uppercased())' is not implemented in this build")
+            notAvailable("Topology tool '\(chars.uppercased())'")
             return true
-        case "w" where shift: return true
         default:
             return false
         }
-    }
-
-    private func addPointAtCenter() {
-        let center = GeoPoint(longitude: canvas.centerLon, latitude: canvas.centerLat)
-        let docCenter = canvas.displayTransform.displayToDocument(center)
-        session.addPointFeature(at: docCenter)
-        showStatus("Added point at map center")
     }
 
     /// Applies a typed command: `r<deg>` rotate, `mx<n>y<n>` move (decimetres), `ex/ey/es` extrude.
@@ -955,17 +1389,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             if session.isDrafting { session.finishDraft(area: canvas.mode == .drawArea) }
             return
         }
-        if text == "r" {
-            // Double-tap R: nothing pending; rotation is interactive via drag in rotate mode.
-            return
-        }
+        if text == "r" { return }
         if text.hasPrefix("r"), let degrees = Double(text.dropFirst()) {
             session.rotateSelected(degrees: degrees)
             showStatus("Rotated selection by \(degrees)°")
             return
         }
         if text.hasPrefix("m") {
-            // m [x<n>] [y<n>] in decimetres (e.g. mx10, mx10y-5).
             let regex = try? NSRegularExpression(pattern: "^m(?:x(-?[0-9.]+))?(?:y(-?[0-9.]+))?$")
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             guard let match = regex?.firstMatch(in: text, options: [], range: range) else { return }
@@ -987,10 +1417,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             return
         }
         if text.hasPrefix("es") || text.hasPrefix("ex") || text.hasPrefix("ey") {
-            showStatus("Extrude commands are not implemented in this build")
+            notAvailable("Extrude commands")
             return
         }
     }
+
+    // MARK: - NSWindowDelegate
+
+    func windowWillClose(_ notification: Notification) {
+        settings.workbenchLayout.isRightPanelVisible = isRightPanelVisible
+        AppSettingsService.save(settings)
+    }
+
+    // MARK: - Diagnostics / snapshot hooks
 
     /// One-line description of window/view visibility state, used by the WOSM_DIAG hook.
     func diagnosticsSummary() -> String {
@@ -1000,16 +1439,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         parts.append("bundle=\(Bundle.main.bundleIdentifier ?? "nil")")
         parts.append("active=\(NSApp.isActive) key=\(window.isKeyWindow) visible=\(window.isVisible) occlusion=\(window.occlusionState.rawValue)")
         parts.append("win=\(NSStringFromRect(window.frame)) screen=\(NSStringFromRect(screen))")
-        parts.append("root=\(NSStringFromRect(root.frame)) flipped=\(root.isFlipped) subviews=\(root.subviews.count) layer=\(root.layer != nil)")
+        parts.append("root=\(NSStringFromRect(root.frame)) flipped=\(root.isFlipped) subviews=\(root.subviews.count)")
         func rectInWindow(_ v: NSView) -> String {
             let r = v.convert(v.bounds, to: nil)
-            return "\(NSStringFromRect(r))[\(v.subviews.count) sub, hidden=\(v.isHidden), layer=\(v.layer != nil), alpha=\(v.alphaValue)]"
+            return "\(NSStringFromRect(r))[\(v.subviews.count) sub, hidden=\(v.isHidden)]"
         }
-        parts.append("toolbarInWin=\(rectInWindow(toolbarView))")
-        parts.append("splitInWin=\(rectInWindow(splitView))")
+        parts.append("toolbarInWin=\(rectInWindow(toolbarRow))")
+        parts.append("railInWin=\(rectInWindow(railView))")
+        parts.append("centerInWin=\(rectInWindow(centerArea))")
         parts.append("canvasInWin=\(rectInWindow(canvas))")
         parts.append("panelInWin=\(rectInWindow(panel.root))")
-        parts.append("statusInWin=\(rectInWindow(statusView))")
+        parts.append("statusInWin=\(rectInWindow(statusBar))")
         parts.append("theme=\(ThemeService.shared.effectiveThemeId) zoom=\(canvas.zoom) draws=\(canvas.drawCallCount) tilesDrawn=\(canvas.tilesDrawnCount) featuresDrawn=\(canvas.vectorFeaturesDrawnCount)")
         return parts.joined(separator: " | ")
     }
@@ -1019,15 +1459,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         guard let root = window?.contentView, let layer = root.layer else { return "no layer" }
         var lines: [String] = []
         func dump(_ l: CALayer, _ depth: Int) {
-            if lines.count > 80 { return }
+            if lines.count > 60 { return }
             let indent = String(repeating: "  ", count: depth)
             let contents = l.contents != nil ? "contents=yes" : "contents=nil"
-            let cls = String(describing: type(of: l))
-            lines.append("\(indent)\(cls) frame=\(NSStringFromRect(l.frame)) bounds=\(NSStringFromRect(l.bounds)) hidden=\(l.isHidden) opacity=\(l.opacity) \(contents) masks=\(l.masksToBounds) opaque=\(l.isOpaque) sublayers=\(l.sublayers?.count ?? 0)")
+            lines.append("\(indent)\(String(describing: type(of: l))) frame=\(NSStringFromRect(l.frame)) hidden=\(l.isHidden) \(contents)")
             for sub in l.sublayers ?? [] { dump(sub, depth + 1) }
         }
         dump(layer, 0)
         return lines.joined(separator: "\n")
+    }
+
+    /// Developer/CI hook: selects the first feature (exercises tag editor + selection overlay).
+    func debugSelectFirstFeature() {
+        if let feature = session.activeLayer.features.first {
+            session.select(feature, additive: false)
+        }
     }
 
     var debugZoom: Int { canvas.zoom }
@@ -1035,31 +1481,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     /// Developer hook: returns the main visual components for snapshot capture.
     func snapshotComponents() -> [(String, NSView)] {
-        let items: [(String, NSView)] = [("toolbar", toolbarView), ("canvas", canvas), ("panel", panel.root), ("status", statusView)]
+        let items: [(String, NSView)] = [("toolbar", toolbarRow), ("rail", railView), ("canvas", canvas), ("panel", panel.root), ("status", statusBar)]
         return items
-    }
-
-    // MARK: - NSSplitViewDelegate / NSWindowDelegate
-
-    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        320
-    }
-
-    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        splitView.bounds.width - 280
-    }
-
-    func splitViewDidResizeSubviews(_ notification: Notification) {
-        if let panelView = panel?.root, !panelView.isHidden {
-            let width = panelView.frame.width
-            if width >= WorkbenchLayoutSettings.minRightPanelWidth && width <= WorkbenchLayoutSettings.maxRightPanelWidth {
-                settings.workbenchLayout.rightPanelWidth = Double(width)
-            }
-        }
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        settings.workbenchLayout.isRightPanelVisible = isRightPanelVisible
-        AppSettingsService.save(settings)
     }
 }
