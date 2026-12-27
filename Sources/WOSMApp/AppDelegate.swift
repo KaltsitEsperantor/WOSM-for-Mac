@@ -24,8 +24,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mainWindowController = MainWindowController(settings: settings)
         buildMenuBar()
         mainWindowController.showWindow(nil)
-        mainWindowController.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        presentMainWindow()
+        // When launched from Xcode or a terminal (no app bundle), the first activation request
+        // can be ignored by the window server; retry briefly so the window always comes forward.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.presentMainWindow() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.presentMainWindow() }
 
         // Developer/CI smoke-test hook: optionally open a file and write a PNG snapshot of the
         // window contents, then quit. Triggered only through environment variables.
@@ -61,6 +64,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSApp.terminate(nil)
             }
         }
+    }
+
+    /// Brings the main window to the front using the activation API of the running system.
+    /// `activate(ignoringOtherApps:)` is a no-op on macOS 14+, so newer systems use `activate()`.
+    private func presentMainWindow() {
+        guard let window = mainWindowController.window else { return }
+        NSApp.setActivationPolicy(.regular)
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        mainWindowController?.window?.makeKeyAndOrderFront(nil)
     }
 
     @objc private func systemAppearanceChanged() {
