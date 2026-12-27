@@ -225,16 +225,19 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
       (some panel captions remain English)
 - [~] Settings: subset of tabs (no appearance/theme editor, presets toolbar setup, plugins page,
       accounts); dialog "OK" persists immediately
-- [ ] Welcome / startup splash, relation editor, layers window, preset apply/toolbar windows,
+- [ ] Welcome / startup splash, relation editor, layers window, preset toolbar setup window,
       theme package import UI, plugins window, Python terminal
 
 ### Ecosystem
 - [x] CLI subset: `help`, `--version`, `import`, `convert` (`--input/--output/--projection/--wkt`)
 - [ ] Plugins (manifest/JSON5, installer, trust store, process/native transports) — design in spec 09
 - [ ] Full CLI (`download`, `changeset`, `upload`)
-- [x] Tests: 80 XCTest cases covering geo math, projections, tile layout/source/validation,
+- [x] JOSM preset catalog: `defaultpresets.xml` parser (groups, chunks/references, item/key/text/
+      combo/check fields), search, localized names, preset browser window (apply fixed tags to the
+      selection, ⇧⌘B)
+- [x] Tests: 84 XCTest cases covering geo math, projections, tile layout/source/validation,
       settings, themes, formats (including generated PBF/Shapefile fixtures), editing session,
-      validation
+      validation, preset catalog
 
 ### Known deviations / fixes vs the original source
 - Null arrays in `settings.json` are treated as empty instead of discarding the whole file.

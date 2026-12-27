@@ -164,6 +164,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(menu, L10n.t("Main.Menu.SelectAll") == "Main.Menu.SelectAll" ? "Select All" : L10n.t("Main.Menu.SelectAll"), #selector(MainWindowController.selectAllFeatures(_:)), "a")
         }
 
+        addMenu(L10n.t("Main.Menu.Presets") == "Main.Menu.Presets" ? "Presets" : L10n.t("Main.Menu.Presets")) { menu in
+            add(menu, "Preset Browser…", #selector(MainWindowController.showPresetBrowser(_:)), "b", [.command, .shift])
+        }
+
         addMenu(L10n.t("Main.Menu.View")) { menu in
             add(menu, L10n.t("Main.Menu.ZoomIn") == "Main.Menu.ZoomIn" ? "Zoom In" : L10n.t("Main.Menu.ZoomIn"), #selector(MainWindowController.zoomIn(_:)), "+")
             add(menu, L10n.t("Main.Menu.ZoomOut") == "Main.Menu.ZoomOut" ? "Zoom Out" : L10n.t("Main.Menu.ZoomOut"), #selector(MainWindowController.zoomOut(_:)), "-")

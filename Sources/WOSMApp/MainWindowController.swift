@@ -22,6 +22,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private var settingsController: SettingsWindowController?
     private var helpController: HelpWindowController?
     private var validatorController: DataValidatorWindowController?
+    private var presetBrowserController: PresetBrowserWindowController?
     private var currentHoverGeo: GeoPoint?
 
     init(settings: AppSettings) {
@@ -764,6 +765,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         } else {
             alert.runModal()
         }
+    }
+
+    @objc func showPresetBrowser(_ sender: Any?) {
+        if presetBrowserController == nil {
+            presetBrowserController = PresetBrowserWindowController(session: session)
+        }
+        presetBrowserController?.showWindow(nil)
+        presetBrowserController?.window?.makeKeyAndOrderFront(nil)
     }
 
     @objc func showDataValidator(_ sender: Any?) {
