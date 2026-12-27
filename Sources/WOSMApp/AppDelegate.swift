@@ -63,6 +63,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             try? data.write(to: URL(fileURLWithPath: snapshotPath))
                         }
                     }
+                    // Render the Core Animation layer tree: this shows what the window server actually composites.
+                    if let root = view.superview ?? Optional(view), let layer = root.layer {
+                        let width = Int(root.bounds.width), height = Int(root.bounds.height)
+                        if width > 0 && height > 0, let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                            layer.render(in: ctx)
+                            if let image = ctx.makeImage() {
+                                let rep = NSBitmapImageRep(cgImage: image)
+                                if let data = rep.representation(using: .png, properties: [:]) {
+                                    try? data.write(to: URL(fileURLWithPath: (snapshotPath as NSString).deletingPathExtension + "-layer.png"))
+                                }
+                            }
+                        }
+                    }
                     let directory = (snapshotPath as NSString).deletingPathExtension
                     try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: nil)
                     for (name, component) in self.mainWindowController.snapshotComponents() {
@@ -76,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                     let info = "zoom=\(self.mainWindowController.debugZoom) canvas=\(self.mainWindowController.debugCanvasSize) features=\(self.mainWindowController.session.activeLayer.features.count)\n"
                     try? info.write(toFile: directory + "/info.txt", atomically: true, encoding: .utf8)
+                    try? (self.mainWindowController.diagnosticsSummary() + "\n\n" + self.mainWindowController.layerTreeDump()).write(toFile: directory + "/details.txt", atomically: true, encoding: .utf8)
                 }
                 NSApp.terminate(nil)
             }

@@ -994,18 +994,40 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     /// One-line description of window/view visibility state, used by the WOSM_DIAG hook.
     func diagnosticsSummary() -> String {
-        guard let window = window else { return "no window" }
+        guard let window = window, let root = window.contentView else { return "no window" }
         let screen = window.screen?.visibleFrame ?? .zero
         var parts: [String] = []
         parts.append("bundle=\(Bundle.main.bundleIdentifier ?? "nil")")
         parts.append("active=\(NSApp.isActive) key=\(window.isKeyWindow) visible=\(window.isVisible) occlusion=\(window.occlusionState.rawValue)")
         parts.append("win=\(NSStringFromRect(window.frame)) screen=\(NSStringFromRect(screen))")
-        parts.append("toolbar=\(NSStringFromRect(toolbarView.frame))")
-        parts.append("canvas=\(NSStringFromRect(canvas.frame)) hidden=\(canvas.isHidden)")
-        parts.append("panel=\(NSStringFromRect(panel.root.frame)) hidden=\(panel.root.isHidden)")
-        parts.append("status=\(NSStringFromRect(statusView.frame))")
+        parts.append("root=\(NSStringFromRect(root.frame)) flipped=\(root.isFlipped) subviews=\(root.subviews.count) layer=\(root.layer != nil)")
+        func rectInWindow(_ v: NSView) -> String {
+            let r = v.convert(v.bounds, to: nil)
+            return "\(NSStringFromRect(r))[\(v.subviews.count) sub, hidden=\(v.isHidden), layer=\(v.layer != nil), alpha=\(v.alphaValue)]"
+        }
+        parts.append("toolbarInWin=\(rectInWindow(toolbarView))")
+        parts.append("splitInWin=\(rectInWindow(splitView))")
+        parts.append("canvasInWin=\(rectInWindow(canvas))")
+        parts.append("panelInWin=\(rectInWindow(panel.root))")
+        parts.append("statusInWin=\(rectInWindow(statusView))")
         parts.append("theme=\(ThemeService.shared.effectiveThemeId) zoom=\(canvas.zoom) draws=\(canvas.drawCallCount) tilesDrawn=\(canvas.tilesDrawnCount) featuresDrawn=\(canvas.vectorFeaturesDrawnCount)")
         return parts.joined(separator: " | ")
+    }
+
+    /// Recursive dump of the layer tree: frame, hidden, contents presence.
+    func layerTreeDump() -> String {
+        guard let root = window?.contentView, let layer = root.layer else { return "no layer" }
+        var lines: [String] = []
+        func dump(_ l: CALayer, _ depth: Int) {
+            if lines.count > 80 { return }
+            let indent = String(repeating: "  ", count: depth)
+            let contents = l.contents != nil ? "contents=yes" : "contents=nil"
+            let cls = String(describing: type(of: l))
+            lines.append("\(indent)\(cls) frame=\(NSStringFromRect(l.frame)) bounds=\(NSStringFromRect(l.bounds)) hidden=\(l.isHidden) opacity=\(l.opacity) \(contents) masks=\(l.masksToBounds) opaque=\(l.isOpaque) sublayers=\(l.sublayers?.count ?? 0)")
+            for sub in l.sublayers ?? [] { dump(sub, depth + 1) }
+        }
+        dump(layer, 0)
+        return lines.joined(separator: "\n")
     }
 
     var debugZoom: Int { canvas.zoom }

@@ -40,11 +40,27 @@ final class ThemedView: NSView {
     var drawsTopBorder = false
     var drawsBottomBorder = false
 
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+    }
+
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
+        // AppKit's layer-backed drawing passes a dirty rect in the window-sized shared backing
+        // surface that extends beyond this view's bounds (macOS 26); without clipping, filling
+        // dirtyRect would paint over sibling views across the whole window.
+        guard let context = NSGraphicsContext.current else { return }
+        context.saveGraphicsState()
+        context.cgContext.clip(to: bounds)
         background.setFill()
-        dirtyRect.fill()
+        dirtyRect.intersection(bounds).fill()
         ThemeUI.border.setFill()
         if drawsTopBorder {
             NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
@@ -52,6 +68,7 @@ final class ThemedView: NSView {
         if drawsBottomBorder {
             NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
         }
+        context.restoreGraphicsState()
     }
 }
 

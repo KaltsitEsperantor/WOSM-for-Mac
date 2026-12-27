@@ -73,6 +73,7 @@ final class MapCanvasView: NSView {
     init(session: EditorSession) {
         self.session = session
         super.init(frame: .zero)
+        wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
     }
 
@@ -229,9 +230,11 @@ final class MapCanvasView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current else { return }
         drawCallCount += 1
-        ThemeUI.mapBackground.setFill()
-        bounds.fill()
         context.saveGraphicsState()
+        // Clip to our own bounds: the layer-backed dirty rect can cover the whole window.
+        context.cgContext.clip(to: bounds)
+        ThemeUI.mapBackground.setFill()
+        dirtyRect.intersection(bounds).fill()
         drawTiles(in: context)
         drawVectorFeatures(in: context)
         drawDraft(in: context)
