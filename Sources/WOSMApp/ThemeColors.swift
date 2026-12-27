@@ -23,6 +23,7 @@ enum ThemeUI {
     static var border: NSColor { palette.border.nsColor }
     static var accent: NSColor { palette.accent.nsColor }
     static var selection: NSColor { palette.selection.nsColor }
+    static var selectionText: NSColor { palette.selectionText.nsColor }
     static var mapBackground: NSColor { palette.mapBackground.nsColor }
     static var accentText: NSColor { palette.accentText.nsColor }
     static var error: NSColor { palette.error.nsColor }

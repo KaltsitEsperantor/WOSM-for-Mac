@@ -125,6 +125,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private var isRightPanelVisible = true
     private var keyCommandBuffer = ""
     private var tileServiceCache: [String: TileService] = [:]
+    private struct TileHealth {
+        var successes = 0
+        var failures = 0
+        var lastStatus: Int?
+    }
+    /// Network outcome counters per `layerId|signature` (used to detect blocked/unreachable sources).
+    private var tileHealthByKey: [String: TileHealth] = [:]
+    /// Imagery source names already attempted for a layer id (prevents failover loops).
+    private var tileFailoverTriedSources: [String: Set<String>] = [:]
+    /// `layerId|signature` keys for which every candidate source has been tried.
+    private var tileFailoverExhausted: Set<String> = []
+    private let tileFailureThreshold = 3
     private var downloadController: OSMDownloadController?
     private var settingsController: SettingsWindowController?
     private var helpController: HelpWindowController?
@@ -242,7 +254,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             self?.updateStatusSummary()
         }
         panel.onStatus = { [weak self] message in self?.showStatus(message) }
-        panel.onOpenSettings = { [weak self] in self?.openSettings(nil) }
+        panel.onOpenSettings = { [weak self] in self?.openSettings(section: .sources) }
         panel.onApplyPreset = { [weak self] preset in self?.applyPresetToSelection(preset) }
         panel.onPinPreset = { [weak self] preset in self?.pinPreset(preset) }
 
@@ -564,7 +576,98 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                     continue
                 }
             }
+            let layerId = layer.id
+            service.onFetchOutcome = { [weak self] outcome in
+                DispatchQueue.main.async {
+                    self?.handleTileFetchOutcome(layerId: layerId, signature: signature, outcome: outcome)
+                }
+            }
             canvas.setTileService(service, forLayerId: layer.id, signature: signature)
+        }
+    }
+
+    /// Counts tile fetch outcomes per layer/source; after repeated failures with no success (for example
+    /// HTTP 403 from a blocked imagery host) the layer is temporarily switched to another tile source.
+    private func handleTileFetchOutcome(layerId: String, signature: String, outcome: TileService.TileFetchOutcome) {
+        guard let layer = settings.imageLayers.first(where: { $0.id == layerId && $0.kind == .raster && !$0.isReferenceImage }),
+              tileSignature(for: layer) == signature else { return }
+        let key = layerId + "|" + signature
+        switch outcome {
+        case .loaded:
+            tileHealthByKey[key, default: TileHealth()].successes += 1
+        case .noTile:
+            break
+        case .failed(let statusCode):
+            var health = tileHealthByKey[key] ?? TileHealth()
+            health.failures += 1
+            if let statusCode = statusCode { health.lastStatus = statusCode }
+            tileHealthByKey[key] = health
+            if health.successes == 0, health.failures >= tileFailureThreshold, !tileFailoverExhausted.contains(key) {
+                attemptTileFailover(for: layer, signature: signature, statusCode: health.lastStatus)
+            }
+        }
+    }
+
+    /// Switches a failing imagery layer to the next usable source in memory (not persisted): OpenStreetMap
+    /// standard first, then the other bundled sources. If every candidate fails, a single error toast is shown.
+    private func attemptTileFailover(for layer: MapImageLayer, signature: String, statusCode: Int?) {
+        let layerId = layer.id
+        let failedSourceName = settings.getSourceForLayer(layer)?.name ?? layer.sourceName
+        var tried = tileFailoverTriedSources[layerId] ?? []
+        tried.insert(failedSourceName)
+        tileFailoverTriedSources[layerId] = tried
+
+        let statusText = statusCode.map { "HTTP \($0)" } ?? L10n.t("Imagery.TileFailover.NetworkError")
+        let preferredNames = [
+            "OpenStreetMap（标准）",
+            "Esri 清晰世界影像（测试版）",
+            "OpenTopoMap",
+            "OpenAerialMap 融合图层，由 Kontur.io 提供",
+            "Mapbox 卫星",
+        ]
+        let candidates = settings.tileSources.filter { source in
+            source.isVisible && !source.source.isEmpty && !tried.contains(source.name) && source.name != failedSourceName
+                && (try? TileSource(preset: source)) != nil
+        }
+        var ordered = preferredNames.compactMap { name in candidates.first { $0.name == name } }
+        ordered.append(contentsOf: candidates.filter { source in !preferredNames.contains(source.name) })
+        guard let replacement = ordered.first else {
+            tileFailoverExhausted.insert(layerId + "|" + signature)
+            showToast(
+                title: L10n.t("Imagery.TileFailover.Title"),
+                message: OSMMessageFormat.format(L10n.t("Imagery.TileFailover.Exhausted"), [failedSourceName, statusText]),
+                isError: true,
+                duration: 10)
+            return
+        }
+
+        // Drop the failing source's health counters, service and staged tiles, then point the layer at the fallback.
+        tileHealthByKey = tileHealthByKey.filter { !$0.key.hasPrefix(layerId + "|") }
+        discardTileServices(forLayerId: layerId)
+        let previousSourceName = layer.sourceName
+        layer.sourceName = replacement.name
+        layer.source = replacement.source
+        if layer.name == previousSourceName || layer.name.isEmpty || layer.name == failedSourceName {
+            layer.name = replacement.name
+        }
+        rebuildTileServices()
+        canvas.needsDisplay = true
+        updateActiveLayerLabel()
+        panel.reloadLayers()
+        showToast(
+            title: L10n.t("Imagery.TileFailover.Title"),
+            message: OSMMessageFormat.format(L10n.t("Imagery.TileFailover.Switched"), [failedSourceName, statusText, replacement.name]),
+            isError: true,
+            duration: 10)
+    }
+
+    private func discardTileServices(forLayerId layerId: String) {
+        let prefix = layerId + "|"
+        for key in tileServiceCache.keys where key.hasPrefix(prefix) {
+            if let service = tileServiceCache.removeValue(forKey: key) {
+                service.onFetchOutcome = nil
+                service.shutdown()
+            }
         }
     }
 
@@ -1206,6 +1309,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         showDownloadDialog(nil)
     }
 
+    /// Developer/CI hook: opens the settings sheet on a specific tab.
+    func debugOpenSettings(section: SettingsSection) {
+        openSettings(section: section)
+    }
+
     /// Developer/CI hook: sets the active layer's download bounds for the downloaded-area overlay.
     func debugSetDownloadBounds(_ bounds: GeoBounds) {
         session.document.downloadBounds = bounds
@@ -1457,8 +1565,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     // MARK: - Settings / Help / dialogs
 
     @objc func openSettings(_ sender: Any?) {
+        openSettings(section: .appearance)
+    }
+
+    func openSettings(section: SettingsSection) {
         guard settingsController == nil, let window = window else { return }
-        let controller = SettingsWindowController(settings: settings.clone())
+        let controller = SettingsWindowController(settings: settings.clone(), section: section)
         settingsController = controller
         controller.onApply = { [weak self] updated in
             guard let self = self else { return }
@@ -1477,6 +1589,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private func applyUpdatedSettings(_ updated: AppSettings) {
         settings = updated
         AppSettingsService.ensureDefaults(settings)
+        // Settings may have changed tile sources manually; start tile health/failover tracking fresh.
+        tileHealthByKey.removeAll()
+        tileFailoverTriedSources.removeAll()
+        tileFailoverExhausted.removeAll()
         LocalizationService.shared.applyLanguage(settings.languageId)
         ThemeService.shared.applyTheme(settings.themeId)
         if let error = AppSettingsService.saveReturningError(settings) {

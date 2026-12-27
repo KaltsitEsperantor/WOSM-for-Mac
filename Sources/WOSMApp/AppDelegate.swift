@@ -72,6 +72,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     case "revert": self.mainWindowController.debugOpenRevertSheet()
                     case "presetApply": self.mainWindowController.debugOpenPresetApplySheet()
                     case "presetToolbar": self.mainWindowController.debugOpenPresetToolbarSetup()
+                    case "settings": self.mainWindowController.debugOpenSettings(section: .appearance)
+                    case "settingsData": self.mainWindowController.debugOpenSettings(section: .data)
+                    case "settingsGps": self.mainWindowController.debugOpenSettings(section: .gpsPoints)
+                    case "settingsSources": self.mainWindowController.debugOpenSettings(section: .sources)
                     default: break
                     }
                 }

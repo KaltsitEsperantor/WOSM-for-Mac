@@ -8,6 +8,17 @@ public final class TileService {
     public static let defaultUserAgent = "WOSM-macOS/0.1.2"
     public static let maxTileBytes = TileImageValidator.maxResponseBytes
 
+    /// Result of one network tile fetch (cache hits and no-tile markers are reported separately).
+    public enum TileFetchOutcome {
+        case loaded
+        case noTile
+        case failed(statusCode: Int?)
+    }
+
+    /// Optional observer for network fetch outcomes (called on a background queue). Used by the main
+    /// window to detect a blocked/unreachable imagery source and fall back to another tile source.
+    public var onFetchOutcome: ((TileFetchOutcome) -> Void)?
+
     public let source: TileSource
     public let cacheRoot: URL
     public let accessToken: String?
@@ -141,11 +152,13 @@ public final class TileService {
             guard let self = self else { return }
             guard let http = response as? HTTPURLResponse, let data = data, error == nil else {
                 if let error = error { Logger.error("Tile request failed: \(url.host ?? "")", error) }
+                self.onFetchOutcome?(.failed(statusCode: nil))
                 completion(nil)
                 return
             }
             Logger.log(url: urlString, status: "\(http.statusCode)")
             guard (200..<300).contains(http.statusCode), !data.isEmpty, data.count <= TileService.maxTileBytes else {
+                self.onFetchOutcome?(.failed(statusCode: http.statusCode))
                 completion(nil)
                 return
             }
@@ -153,16 +166,19 @@ public final class TileService {
             let etag = TileSource.normalizeSignatures([http.headerValue("ETag") ?? ""]).first
             if let etag = etag, self.source.noTileEtags.contains(etag) {
                 try? TileDiskCache.writeNoTileMarker(root: self.cacheRoot, identity: self.source.cacheIdentity, z: z, x: x, y: y)
+                self.onFetchOutcome?(.noTile)
                 completion(nil)
                 return
             }
             if !self.source.noTileMd5s.isEmpty, self.source.noTileMd5s.contains(WOSMMD5Hex(data).lowercased()) {
                 try? TileDiskCache.writeNoTileMarker(root: self.cacheRoot, identity: self.source.cacheIdentity, z: z, x: x, y: y)
+                self.onFetchOutcome?(.noTile)
                 completion(nil)
                 return
             }
             guard let ext = TileImageValidator.validate(data, mediaType: http.headerValue("Content-Type")) else {
                 Logger.info("Rejected non-tile response from \(url.host ?? "") (\(data.count) bytes)")
+                self.onFetchOutcome?(.failed(statusCode: http.statusCode))
                 completion(nil)
                 return
             }
@@ -171,7 +187,9 @@ public final class TileService {
             } catch {
                 Logger.error("Failed to write tile cache", error)
             }
-            completion(self.decode(data))
+            let image = self.decode(data)
+            self.onFetchOutcome?(image == nil ? .failed(statusCode: http.statusCode) : .loaded)
+            completion(image)
         }
         task.resume()
     }

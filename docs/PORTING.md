@@ -248,8 +248,14 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
 - [x] Help window, About, data validator window, OSM download sheet (full replica, see above)
 - [x] Localization: 10 original languages (system + 9 explicit), live switch for dialogs/menus
       (some panel captions remain English)
-- [~] Settings: subset of tabs (no appearance/theme editor, presets toolbar setup, plugins page,
-      accounts); dialog "OK" persists immediately
+- [x] Settings window (860×660, four custom themed tabs): Appearance (theme picker with icons and
+      author, metadata/description, New/Edit/Copy theme editor with 12 color tokens + contrast
+      validation, Import .wosm-theme/.zip package, Remove user theme, language with validated
+      preview card), Data (import projection + custom WKT, map alignment display transform,
+      tile performance/cache days, autosave/backup/notify/debug with validation), GPS points
+      (line distance, point size, six color modes, speed profile, heatmap blend/adjustment/target
+      color), Tile sources (list with active marker, add/remove, all source fields + validation).
+      The Layers card "Settings" button opens the Tile sources tab; ⌘, opens Appearance.
 - [x] Map rendering parity: bridge/tunnel structure underlays, ford dashes, embankment/cutting
       terrain ticks, tunnel→surface→bridge depth order, hovered/selection/vertex-handle overlays,
       name/ref labels (shield only for refs), and the orange downloaded-area overlay (#F08A24 hatch
@@ -260,8 +266,7 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
       geometry filtering + mismatch dialogs, PresetToolbar (pin/menus/icons/remove, persisted
       `PresetToolbarButtons`), PresetToolbarSetupWindow (lazy tree, pin group/item, pinned list),
       Presets menu (Open presets panel / Preset toolbar…), tag key/value autocomplete popup
-- [ ] Welcome / startup splash, relation editor, layers window,
-      theme package import UI, plugins window, Python terminal
+- [ ] Welcome / startup splash, relation editor, layers window, plugins window, Python terminal
 
 ### Ecosystem
 - [x] CLI subset: `help`, `--version`, `import`, `convert` (`--input/--output/--projection/--wkt`)
@@ -273,7 +278,8 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
 - [x] Tests: upload core (change XML build/diff, moved-vertex/node-reuse sync, diffResult
       mappings/coverage, full apply, batch phases + reference remap), account store/validation,
       credential headers, PKCE vector, presets (catalog, XML counts, patch command, toolbar,
-      icons, autocomplete) and vector style classification/modifiers (116 total)
+      icons, autocomplete), vector style classification/modifiers and theme editing
+      (121 total)
 
 ### Known deviations / fixes vs the original source
 - Null arrays in `settings.json` are treated as empty instead of discarding the whole file.
@@ -286,6 +292,13 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
   the main thread after the save succeeds.
 - macOS 10.13 has no system dark mode: the "system" theme resolves to light there, dark on 10.14+
   when the OS appearance is dark (re-evaluated on screen parameter changes).
+- Tile failover: if a raster imagery layer keeps failing to load tiles (for example HTTP 403 from a
+  blocked host) without a single success, it is temporarily switched in memory to the next usable
+  tile source (OpenStreetMap standard first, then Esri Clarity / OpenTopoMap / OpenAerialMap /
+  Mapbox) and a toast explains the switch. Saved settings are left untouched; the switch becomes
+  persistent only if the user later saves settings/layers.
+- The settings tab strip is custom-drawn (ThemedView) instead of NSTabView: the system tab control
+  does not follow the WOSM palette reliably on macOS 26.
 
 ## Notes on testing
 

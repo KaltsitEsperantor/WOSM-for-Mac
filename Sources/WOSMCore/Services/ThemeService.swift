@@ -92,8 +92,27 @@ public struct ThemeDefinition: Equatable {
     public var colors: [String: String]
     public var palette: ThemePalette
     public var isBuiltIn: Bool
+    public var fontFamily: String
+    /// Description text (from `theme.json` or the theme's `README.md`).
+    public var description: String
+    /// Absolute path to the theme's `icon.png`, when present.
+    public var iconPath: String?
+    /// Absolute path to the theme folder (nil for built-in themes that are embedded).
+    public var directoryPath: String?
 
-    public init(id: String, name: String, author: String, version: String, baseTheme: String, colors: [String: String], isBuiltIn: Bool) {
+    public init(
+        id: String,
+        name: String,
+        author: String,
+        version: String,
+        baseTheme: String,
+        colors: [String: String],
+        isBuiltIn: Bool,
+        fontFamily: String = "Segoe UI",
+        description: String = "",
+        iconPath: String? = nil,
+        directoryPath: String? = nil
+    ) {
         self.id = id
         self.name = name
         self.author = author
@@ -101,6 +120,10 @@ public struct ThemeDefinition: Equatable {
         self.baseTheme = baseTheme
         self.colors = colors
         self.isBuiltIn = isBuiltIn
+        self.fontFamily = fontFamily
+        self.description = description
+        self.iconPath = iconPath
+        self.directoryPath = directoryPath
         var resolved = baseTheme.lowercased() == "dark" ? ThemePalette.dark : ThemePalette.light
         func color(_ key: String, _ current: inout RGBAColor) {
             if let hex = colors[key], let parsed = RGBAColor(hex: hex) { current = parsed }
@@ -195,18 +218,38 @@ public final class ThemeService {
         guard let data = try? Data(contentsOf: url),
               let object = try? JSONSerialization.jsonObject(with: data, options: []),
               let dict = object as? [String: Any] else { return nil }
+        let directory = url.deletingLastPathComponent()
         let id = (dict["id"] as? String) ?? ""
         let name = (dict["name"] as? String) ?? id
         let author = (dict["author"] as? String) ?? ""
-        let version = (dict["version"] as? String) ?? ""
+        let version = (dict["version"] as? String) ?? "1.0"
+        let fontFamily = (dict["fontFamily"] as? String) ?? "Segoe UI"
         var base = (dict["baseTheme"] as? String) ?? "light"
         if id == "dark" { base = "dark" }
         var colors: [String: String] = [:]
         if let rawColors = dict["colors"] as? [String: Any] {
             for (key, value) in rawColors {
-                if let hex = value as? String, RGBAColor(hex: hex) != nil { colors[key] = hex }
+                if let hex = value as? String, ThemeService.isValidHexColor(hex) { colors[key] = hex }
             }
         }
-        return ThemeDefinition(id: id, name: name, author: author, version: version, baseTheme: base, colors: colors, isBuiltIn: isBuiltIn)
+        var description = (dict["description"] as? String) ?? ""
+        let readme = directory.appendingPathComponent("README.md")
+        if description.isEmpty, let text = try? String(contentsOf: readme, encoding: .utf8) {
+            description = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let icon = directory.appendingPathComponent("icon.png")
+        let iconPath = FileManager.default.fileExists(atPath: icon.path) ? icon.path : nil
+        return ThemeDefinition(
+            id: id,
+            name: name,
+            author: author,
+            version: version,
+            baseTheme: base,
+            colors: colors,
+            isBuiltIn: isBuiltIn,
+            fontFamily: fontFamily,
+            description: description,
+            iconPath: iconPath,
+            directoryPath: directory.path)
     }
 }
