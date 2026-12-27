@@ -992,6 +992,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         }
     }
 
+    /// One-line description of window/view visibility state, used by the WOSM_DIAG hook.
+    func diagnosticsSummary() -> String {
+        guard let window = window else { return "no window" }
+        let screen = window.screen?.visibleFrame ?? .zero
+        var parts: [String] = []
+        parts.append("bundle=\(Bundle.main.bundleIdentifier ?? "nil")")
+        parts.append("active=\(NSApp.isActive) key=\(window.isKeyWindow) visible=\(window.isVisible) occlusion=\(window.occlusionState.rawValue)")
+        parts.append("win=\(NSStringFromRect(window.frame)) screen=\(NSStringFromRect(screen))")
+        parts.append("toolbar=\(NSStringFromRect(toolbarView.frame))")
+        parts.append("canvas=\(NSStringFromRect(canvas.frame)) hidden=\(canvas.isHidden)")
+        parts.append("panel=\(NSStringFromRect(panel.root.frame)) hidden=\(panel.root.isHidden)")
+        parts.append("status=\(NSStringFromRect(statusView.frame))")
+        parts.append("theme=\(ThemeService.shared.effectiveThemeId) zoom=\(canvas.zoom) draws=\(canvas.drawCallCount) tilesDrawn=\(canvas.tilesDrawnCount) featuresDrawn=\(canvas.vectorFeaturesDrawnCount)")
+        return parts.joined(separator: " | ")
+    }
+
     var debugZoom: Int { canvas.zoom }
     var debugCanvasSize: String { "\(Int(canvas.bounds.width))x\(Int(canvas.bounds.height))" }
 

@@ -30,6 +30,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.presentMainWindow() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.presentMainWindow() }
 
+        if ProcessInfo.processInfo.environment["WOSM_DIAG"] == "1" {
+            let logDiag = { (tag: String) in
+                let line = "WOSM_DIAG[\(tag)] " + self.mainWindowController.diagnosticsSummary()
+                FileHandle.standardError.write(Data((line + "\n").utf8))
+            }
+            logDiag("launch")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { logDiag("t+1s") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { logDiag("t+2.5s") }
+        }
+
+        // Always record a compact startup diagnostics line so Xcode/terminal/bundle runs can be compared.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self = self else { return }
+            Logger.startup("startup diagnostics: " + self.mainWindowController.diagnosticsSummary())
+        }
+
         // Developer/CI smoke-test hook: optionally open a file and write a PNG snapshot of the
         // window contents, then quit. Triggered only through environment variables.
         let env = ProcessInfo.processInfo.environment

@@ -41,6 +41,10 @@ final class MapCanvasView: NSView {
     }
 
     var onCursorGeo: ((GeoPoint?) -> Void)?
+    /// Diagnostics counters (draw calls and tiles actually composited).
+    private(set) var drawCallCount = 0
+    private(set) var tilesDrawnCount = 0
+    private(set) var vectorFeaturesDrawnCount = 0
 
     // Tile caches (decoded images keyed by layer + z/x/y).
     private var tileImages: [String: NSImage] = [:]
@@ -224,6 +228,7 @@ final class MapCanvasView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current else { return }
+        drawCallCount += 1
         ThemeUI.mapBackground.setFill()
         bounds.fill()
         context.saveGraphicsState()
@@ -260,6 +265,7 @@ final class MapCanvasView: NSView {
                         centerPixelX: center.x, centerPixelY: center.y, viewportWidth: w, viewportHeight: h)
                     let rect = NSRect(x: placement.left, y: placement.top, width: placement.width, height: placement.height)
                     image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: CGFloat(layer.opacity), respectFlipped: true, hints: [.interpolation: NSImageInterpolation.low.rawValue])
+                    tilesDrawnCount += 1
                     continue
                 }
                 if pendingTiles.contains(cacheKey) { continue }
@@ -319,6 +325,7 @@ final class MapCanvasView: NSView {
         ordered.sort { $0.paint.layerOrder < $1.paint.layerOrder }
         let opacity = CGFloat(dataLayerOpacity)
 
+        vectorFeaturesDrawnCount += ordered.count
         // Areas and lines first (already ordered), then points.
         for entry in ordered {
             drawFeature(entry.feature, paint: entry.paint, opacity: opacity)
