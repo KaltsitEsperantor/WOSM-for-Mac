@@ -218,6 +218,31 @@ public struct FeaturePartsChange {
     }
 }
 
+/// Records a manual change of a feature's raw OSM identity (upload ▸ Edit raw ID).
+public final class SetFeatureOsmMetadataCommand: EditCommand {
+    public let title = "Edit raw OSM metadata"
+    public let feature: MapFeature
+    public let before: OsmFeatureMetadata?
+    public let after: OsmFeatureMetadata?
+
+    public init(feature: MapFeature, before: OsmFeatureMetadata?, after: OsmFeatureMetadata?) {
+        self.feature = feature
+        self.before = before
+        self.after = after
+    }
+
+    public func execute(in document: MapDocument) {
+        feature.osm = after?.clone()
+        document.activeDataLayerOrFirst.isDirty = true
+        document.markContentChanged()
+    }
+
+    public func undo(in document: MapDocument) {
+        feature.osm = before?.clone()
+        document.markContentChanged()
+    }
+}
+
 /// A hit result for pointer interaction.
 public struct MapHit {
     public enum Target {
@@ -406,6 +431,22 @@ public final class EditorSession {
             for (key, value) in clipboardTags { merged[key] = value }
             setAttributes(merged, for: feature)
         }
+    }
+
+    /// Updates a feature's raw OSM metadata through the undo stack; returns false when unchanged.
+    @discardableResult
+    public func setOsmMetadata(_ metadata: OsmFeatureMetadata?, for feature: MapFeature) -> Bool {
+        let before = feature.osm?.clone()
+        let after = metadata?.clone()
+        let equal: Bool
+        if before == nil && after == nil { equal = true }
+        else if let b = before, let a = after {
+            equal = b.primitiveType == a.primitiveType && b.id == a.id && b.version == a.version && b.nodeReferences == a.nodeReferences
+        } else { equal = false }
+        if equal { return false }
+        commandStack.execute(SetFeatureOsmMetadataCommand(feature: feature, before: before, after: after), in: document)
+        onChange?()
+        return true
     }
 
     public func setAttributes(_ attributes: [String: String], for feature: MapFeature) {

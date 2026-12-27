@@ -99,6 +99,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var helpController: HelpWindowController?
     private var validatorController: DataValidatorWindowController?
     private var presetBrowserController: PresetBrowserWindowController?
+    private let accountStore = OsmAccountStore()
+    private var accountsController: OsmAccountsController?
+    private var uploadController: OsmUploadWindowController?
+    private var revertController: OsmRevertController?
     private var currentHoverGeo: GeoPoint?
     private var lastDocumentStatus = ""
 
@@ -872,9 +876,248 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    // MARK: - OSM upload / accounts / revert
+
+    private func showOsmAlert(title: String, message: String, style: NSAlert.Style = .warning) {
+        let alert = NSAlert()
+        alert.alertStyle = style
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: L10n.t("Common.Close"))
+        if let window = window, window.attachedSheet == nil {
+            alert.beginSheetModal(for: window, completionHandler: nil)
+        } else {
+            alert.runModal()
+        }
+    }
+
+    @objc func showAccounts(_ sender: Any?) {
+        openAccounts(sender)
+    }
+
+    @objc private func openAccounts(_ sender: Any?) {
+        guard accountsController == nil, let window = window, window.attachedSheet == nil else { return }
+        let controller = OsmAccountsController(store: accountStore)
+        accountsController = controller
+        window.beginSheet(controller.window!) { [weak self] _ in
+            self?.accountsController = nil
+        }
+    }
+
+    /// Resolves the active OSM account and its stored credential; opens the account manager when
+    /// no active account exists.
+    private func requireOsmAccount(completion: @escaping (OsmAccount, OsmAccountCredential) -> Void) {
+        if let account = accountStore.getActive(), let credential = accountStore.getCredential(account) {
+            completion(account, credential)
+            return
+        }
+        if accountStore.getActive() == nil, let window = window, window.attachedSheet == nil {
+            let controller = OsmAccountsController(store: accountStore)
+            accountsController = controller
+            window.beginSheet(controller.window!) { [weak self] _ in
+                guard let self = self else { return }
+                self.accountsController = nil
+                if let account = self.accountStore.getActive(), let credential = self.accountStore.getCredential(account) {
+                    completion(account, credential)
+                } else {
+                    self.showStatus(L10n.t("Main.OsmUpload.NoCredential"))
+                }
+            }
+            return
+        }
+        showStatus(L10n.t("Main.OsmUpload.NoCredential"))
+        showToast(title: L10n.t("Main.OsmUpload.Title"), message: L10n.t("Main.OsmUpload.NoCredential"), isError: true)
+        if let window = window, window.attachedSheet == nil {
+            let controller = OsmAccountsController(store: accountStore)
+            accountsController = controller
+            window.beginSheet(controller.window!) { [weak self] _ in self?.accountsController = nil }
+        }
+    }
+
     @objc func uploadOsmData(_ sender: Any?) {
-        showStatus("OSM upload is not included in this beta build")
-        showToast(title: L10n.t("Osm.Upload.Title"), message: "Uploading changes to OpenStreetMap is planned for a later version.", isError: false)
+        guard window?.attachedSheet == nil else { return }
+        let document = session.document
+        let preview: OsmChangeBuildResult
+        do {
+            preview = try OsmChangeSerializer.build(document: document, changesetId: 0)
+        } catch {
+            showOsmAlert(title: L10n.t("Osm.Upload.Title"), message: error.localizedDescription)
+            return
+        }
+        guard preview.totalCount > 0 else {
+            showStatus(L10n.t("Main.OsmUpload.NoChanges"))
+            showOsmAlert(title: L10n.t("Osm.Upload.Title"), message: L10n.t("Main.OsmUpload.NoChanges"), style: .informational)
+            return
+        }
+        requireOsmAccount { [weak self] account, credential in
+            guard let self = self, let window = self.window, window.attachedSheet == nil else { return }
+            let controller = OsmUploadWindowController(
+                account: account,
+                preview: preview,
+                document: document,
+                previewFactory: {
+                    (try? OsmChangeSerializer.build(document: self.session.document, changesetId: 0)) ?? preview
+                },
+                metadataUpdater: { [weak self] feature, metadata in
+                    self?.session.setOsmMetadata(metadata, for: feature) ?? false
+                },
+                aiClient: BetterIdAiClient())
+            self.uploadController = controller
+            controller.onCancel = { [weak self, weak controller] in
+                guard let self = self else { return }
+                if let sheet = controller?.window { window.endSheet(sheet) }
+                self.uploadController = nil
+                self.updateWindowTitle()
+                self.panel.refreshAll()
+                self.canvas.needsDisplay = true
+            }
+            controller.onConfirm = { [weak self, weak controller] selection in
+                guard let self = self else { return }
+                if let sheet = controller?.window { window.endSheet(sheet) }
+                self.uploadController = nil
+                self.performOsmUpload(account: account, credential: credential, selection: selection)
+            }
+            window.beginSheet(controller.window!, completionHandler: nil)
+        }
+    }
+
+    private func createOsmChangeset(account: OsmAccount, credential: OsmAccountCredential, selection: OsmUploadSelection, completion: @escaping (Result<Int64, Error>) -> Void) {
+        OsmApiClient().createChangeset(apiBaseUrl: account.apiBaseUrl, credential: credential, comment: selection.comment, source: selection.source, reviewRequested: selection.reviewRequested) { result in
+            completion(result)
+        }
+    }
+
+    private func closeOsmChangesets(_ ids: [Int64], account: OsmAccount, credential: OsmAccountCredential, completion: (() -> Void)? = nil) {
+        guard let first = ids.first else {
+            completion?()
+            return
+        }
+        let rest = Array(ids.dropFirst())
+        OsmApiClient().closeChangeset(apiBaseUrl: account.apiBaseUrl, credential: credential, changesetId: first) { [weak self] result in
+            if case .failure(let error) = result {
+                Logger.error("Failed to close OSM changeset \(first)", error)
+            }
+            self?.closeOsmChangesets(rest, account: account, credential: credential, completion: completion)
+        }
+    }
+
+    private func performOsmUpload(account: OsmAccount, credential: OsmAccountCredential, selection: OsmUploadSelection) {
+        let document = session.document
+        let apiBaseUrl = account.apiBaseUrl
+        var createdChangesets: [Int64] = []
+        showStatus(L10n.t("Main.OsmUpload.CreatingChangeset"))
+        createOsmChangeset(account: account, credential: credential, selection: selection) { [weak self] createResult in
+            guard let self = self else { return }
+            switch createResult {
+            case .failure(let error):
+                self.finishOsmUploadFailure(error, account: account, credential: credential, createdChangesets: createdChangesets)
+            case .success(let changesetId):
+                createdChangesets.append(changesetId)
+                let build: OsmChangeBuildResult
+                do {
+                    build = try OsmChangeSerializer.build(document: document, changesetId: changesetId)
+                } catch {
+                    self.closeOsmChangesets(createdChangesets, account: account, credential: credential)
+                    self.finishOsmUploadFailure(error, account: account, credential: credential, createdChangesets: createdChangesets)
+                    return
+                }
+                self.showStatus(OSMMessageFormat.format(L10n.t("Main.OsmUpload.UploadingChanges"), [OSMMessageFormat.group(build.totalCount)]))
+                let coordinator = OsmChangeUploadCoordinator(apiBaseUrl: apiBaseUrl, credential: credential)
+                let progress: (OsmUploadProgress) -> Void = { [weak self] update in
+                    let text = OSMMessageFormat.format(L10n.t("Main.OsmUpload.Progress"), [
+                        OSMMessageFormat.group(update.completedObjectCount), OSMMessageFormat.group(update.totalObjectCount),
+                        update.batchLabel, update.operation, OSMMessageFormat.group(update.batchObjectCount),
+                    ])
+                    self?.showStatus(text)
+                }
+                let createAdditional: (@escaping (Result<Int64, Error>) -> Void) -> Void = { [weak self] completion in
+                    guard let self = self else { return }
+                    self.createOsmChangeset(account: account, credential: credential, selection: selection) { result in
+                        if case .success(let newId) = result { createdChangesets.append(newId) }
+                        completion(result)
+                    }
+                }
+                coordinator.upload(document: document, build: build, strategy: selection.strategy, chunkSize: selection.chunkSize,
+                                   createAdditionalChangeset: createAdditional, progress: progress) { [weak self] result in
+                    guard let self = self else { return }
+                    // Close every changeset we created, regardless of the outcome.
+                    self.closeOsmChangesets(createdChangesets, account: account, credential: credential)
+                    switch result {
+                    case .success(let outcome):
+                        do {
+                            try OsmChangeSerializer.applyDiffResult(document: document, build: build, responseXml: outcome.responseXml)
+                            self.session.commandStack.clear()
+                            self.syncDataLayerEntry()
+                            self.panel.refreshAll()
+                            self.canvas.needsDisplay = true
+                            self.updateWindowTitle()
+                            self.updateStatusSummary()
+                            let ids = outcome.changesetIds.isEmpty ? createdChangesets : outcome.changesetIds
+                            let idList = ids.map { String($0) }.joined(separator: ", ")
+                            let message = ids.count <= 1
+                                ? OSMMessageFormat.format(L10n.t("Main.OsmUpload.Completed"), [idList])
+                                : OSMMessageFormat.format(L10n.t("Main.OsmUpload.CompletedMultiple"), [idList])
+                            self.showStatus(message)
+                            self.showToast(title: L10n.t("Main.OsmUpload.CompletedTitle"), message: message, isError: false)
+                        } catch {
+                            self.showStatus(L10n.t("Main.OsmUpload.Failed"))
+                            self.showToast(title: L10n.t("Main.OsmUpload.Title"), message: error.localizedDescription, isError: true)
+                        }
+                    case .failure(let error):
+                        self.finishOsmUploadFailure(error, account: account, credential: credential, createdChangesets: createdChangesets)
+                    }
+                }
+            }
+        }
+    }
+
+    private func finishOsmUploadFailure(_ error: Error, account: OsmAccount, credential: OsmAccountCredential, createdChangesets: [Int64]) {
+        showStatus(L10n.t("Main.OsmUpload.Failed"))
+        var apiError: OsmApiError?
+        var batchInfo: OsmUploadBatchInfo?
+        if let uploadError = error as? OsmUploadError {
+            apiError = uploadError.apiError
+            batchInfo = uploadError.batch
+        } else if let direct = error as? OsmApiError {
+            apiError = direct
+        }
+        guard let failure = apiError else {
+            Logger.error("OSM upload failed", error)
+            showToast(title: L10n.t("Main.OsmUpload.Title"), message: error.localizedDescription, isError: true)
+            return
+        }
+        Logger.error("OSM upload failed: \(failure.localizedDescription)")
+        var lines: [String] = []
+        if let status = failure.statusCode {
+            lines.append(OSMMessageFormat.format(L10n.t("Main.OsmUpload.FailedWithStatus"), [String(status)]))
+        } else {
+            lines.append(L10n.t("Main.OsmUpload.Failed"))
+        }
+        if let batch = batchInfo {
+            let successful = batch.successfulBatches.isEmpty ? L10n.t("Main.OsmUpload.NoSuccessfulBatches") : batch.successfulBatches.joined(separator: ", ")
+            lines.append(OSMMessageFormat.format(L10n.t("Main.OsmUpload.BatchFailureDetails"), [
+                batch.batchLabel, batch.operation, batch.objects, String(batch.objectCount), String(batch.xmlBytes), successful,
+            ]))
+        }
+        let body = failure.responseBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !body.isEmpty {
+            lines.append(OSMMessageFormat.format(L10n.t("Main.OsmUpload.ServerResponse"), [String(body.prefix(1000))]))
+        }
+        showToast(title: L10n.t("Main.OsmUpload.Title"), message: lines.joined(separator: "\n"), isError: true)
+        if failure.isInsufficientWritePermission {
+            presentUploadErrorPanel(message: L10n.t("Main.OsmUpload.WritePermissionRequired"))
+        } else if failure.isUnauthorized {
+            presentUploadErrorPanel(message: L10n.t("Main.OsmUpload.AuthenticationFailed"))
+        }
+    }
+
+    private func presentUploadErrorPanel(message: String) {
+        guard let window = window, window.attachedSheet == nil else { return }
+        let controller = OsmUploadErrorController(message: message, title: L10n.t("Main.OsmUpload.Title"))
+        guard let sheet = controller.window else { return }
+        window.beginSheet(sheet) { [weak controller] _ in _ = controller }
+        // Keep the controller alive until the sheet is dismissed.
+        objc_setAssociatedObject(window, Unmanaged.passUnretained(window).toOpaque(), controller, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
 
     @objc func showDownloadDialog(_ sender: Any?) {
@@ -912,6 +1155,51 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Developer/CI hook: opens the OSM download sheet for snapshot verification.
     func debugOpenDownloadSheet() {
         showDownloadDialog(nil)
+    }
+
+    /// Developer/CI hooks: open upload / accounts / revert sheets for snapshot verification.
+    private func demoAccount() -> OsmAccount {
+        var account = OsmAccount()
+        account.displayName = "Demo Mapper"
+        account.authenticationMethod = .oauth2
+        account.isActive = true
+        return account
+    }
+
+    func debugOpenUploadSheet() {
+        guard let window = window, window.attachedSheet == nil else { return }
+        let document = session.document
+        guard let preview = try? OsmChangeSerializer.build(document: document, changesetId: 0) else { return }
+        let controller = OsmUploadWindowController(
+            account: demoAccount(), preview: preview, document: document,
+            previewFactory: { (try? OsmChangeSerializer.build(document: self.session.document, changesetId: 0)) ?? preview },
+            metadataUpdater: { [weak self] feature, metadata in self?.session.setOsmMetadata(metadata, for: feature) ?? false },
+            aiClient: BetterIdAiClient())
+        uploadController = controller
+        window.beginSheet(controller.window!, completionHandler: nil)
+    }
+
+    func debugOpenAccountsSheet() {
+        guard window?.attachedSheet == nil else { return }
+        let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("wosm-demo-accounts.json")
+        let store = OsmAccountStore(fileURL: tempFile, credentialStore: MemoryCredentialStore())
+        var demo = OsmAccount()
+        demo.displayName = "Demo Mapper"
+        demo.authenticationMethod = .oauth2
+        demo.isActive = true
+        try? store.saveAccount(demo, secret: "demo-token")
+        let controller = OsmAccountsController(store: store)
+        accountsController = controller
+        window?.beginSheet(controller.window!, completionHandler: nil)
+    }
+
+    func debugOpenRevertSheet() {
+        guard let window = window, window.attachedSheet == nil else { return }
+        let account = demoAccount()
+        let credential = OsmAccountCredential(method: .oauth2, userName: account.displayName, secret: "demo-token")
+        let controller = OsmRevertController(account: account, credential: credential)
+        revertController = controller
+        window.beginSheet(controller.window!, completionHandler: nil)
     }
 
     var debugDownloadController: OSMDownloadController? { downloadController }
@@ -1048,7 +1336,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     @objc func magicWandTool(_ sender: Any?) { notAvailable("Magic wand") }
     @objc func quickSelectTool(_ sender: Any?) { notAvailable("Quick select") }
     @objc func extrudeTool(_ sender: Any?) { notAvailable("Extrude mode") }
-    @objc func revertOsmChangeset(_ sender: Any?) { notAvailable("OSM revert") }
+    @objc func revertOsmChangeset(_ sender: Any?) {
+        guard window?.attachedSheet == nil else { return }
+        requireOsmAccount { [weak self] account, credential in
+            guard let self = self, let window = self.window, window.attachedSheet == nil else { return }
+            let controller = OsmRevertController(account: account, credential: credential)
+            self.revertController = controller
+            controller.onNotify = { [weak self] message, isError in
+                self?.showToast(title: L10n.t("Osm.Revert.Title"), message: message, isError: isError, duration: 8)
+            }
+            controller.onCompleted = { [weak self] outcome in
+                guard let self = self else { return }
+                let message = outcome.uploadWarning ?? OSMMessageFormat.format(L10n.t("Osm.Revert.UploadNotification"), [String(outcome.revertedChangesetId), String(outcome.uploadedChangesetId)])
+                self.showStatus(message)
+                self.showToast(title: L10n.t("Osm.Revert.Title"), message: message, isError: outcome.uploadWarning != nil, duration: 8)
+            }
+            window.beginSheet(controller.window!) { [weak self] _ in
+                self?.revertController = nil
+            }
+        }
+    }
 
     @objc func orthogonalize(_ sender: Any?) { session.orthogonalizeSelected(); showStatus("Orthogonalized selection") }
     @objc func alignCircle(_ sender: Any?) { session.alignSelectedInCircle(); showStatus("Aligned vertices in circle") }

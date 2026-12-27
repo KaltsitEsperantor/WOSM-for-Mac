@@ -23,16 +23,21 @@ public final class OsmNode {
     public var version: Int
     public var point: GeoPoint
     public var tags: [String: String]
+    /// False for deleted primitives returned by history / changeset downloads.
+    public var visible: Bool
+    public var changesetId: Int64?
 
-    public init(id: Int64, version: Int = 1, point: GeoPoint, tags: [String: String] = [:]) {
+    public init(id: Int64, version: Int = 1, point: GeoPoint, tags: [String: String] = [:], visible: Bool = true, changesetId: Int64? = nil) {
         self.id = id
         self.version = version
         self.point = point
         self.tags = tags
+        self.visible = visible
+        self.changesetId = changesetId
     }
 
     public func clone() -> OsmNode {
-        OsmNode(id: id, version: version, point: point, tags: tags)
+        OsmNode(id: id, version: version, point: point, tags: tags, visible: visible, changesetId: changesetId)
     }
 }
 
@@ -41,16 +46,20 @@ public final class OsmWay {
     public var version: Int
     public var nodeIds: [Int64]
     public var tags: [String: String]
+    public var visible: Bool
+    public var changesetId: Int64?
 
-    public init(id: Int64, version: Int = 1, nodeIds: [Int64] = [], tags: [String: String] = [:]) {
+    public init(id: Int64, version: Int = 1, nodeIds: [Int64] = [], tags: [String: String] = [:], visible: Bool = true, changesetId: Int64? = nil) {
         self.id = id
         self.version = version
         self.nodeIds = nodeIds
         self.tags = tags
+        self.visible = visible
+        self.changesetId = changesetId
     }
 
     public func clone() -> OsmWay {
-        OsmWay(id: id, version: version, nodeIds: nodeIds, tags: tags)
+        OsmWay(id: id, version: version, nodeIds: nodeIds, tags: tags, visible: visible, changesetId: changesetId)
     }
 }
 
@@ -59,16 +68,20 @@ public final class OsmRelation {
     public var version: Int
     public var members: [OsmRelationMember]
     public var tags: [String: String]
+    public var visible: Bool
+    public var changesetId: Int64?
 
-    public init(id: Int64, version: Int = 1, members: [OsmRelationMember] = [], tags: [String: String] = [:]) {
+    public init(id: Int64, version: Int = 1, members: [OsmRelationMember] = [], tags: [String: String] = [:], visible: Bool = true, changesetId: Int64? = nil) {
         self.id = id
         self.version = version
         self.members = members
         self.tags = tags
+        self.visible = visible
+        self.changesetId = changesetId
     }
 
     public func clone() -> OsmRelation {
-        OsmRelation(id: id, version: version, members: members, tags: tags)
+        OsmRelation(id: id, version: version, members: members, tags: tags, visible: visible, changesetId: changesetId)
     }
 }
 

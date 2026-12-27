@@ -25,6 +25,8 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("CoreServices"),
+                .linkedFramework("Security"),
+                .linkedFramework("AppKit"),
                 .linkedLibrary("z"),
                 .linkedLibrary("iconv"),
             ]

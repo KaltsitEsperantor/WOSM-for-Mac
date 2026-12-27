@@ -58,6 +58,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard parts.count == 4 else { return nil }
                 return GeoBounds(minLongitude: parts[0], minLatitude: parts[1], maxLongitude: parts[2], maxLatitude: parts[3])
             }
+            if let sheetKind = env["WOSM_SHEET_PREVIEW"] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                    switch sheetKind {
+                    case "upload": self.mainWindowController.debugOpenUploadSheet()
+                    case "accounts": self.mainWindowController.debugOpenAccountsSheet()
+                    case "revert": self.mainWindowController.debugOpenRevertSheet()
+                    default: break
+                    }
+                }
+            }
             if env["WOSM_DOWNLOAD_PREVIEW"] == "1" || env["WOSM_DOWNLOAD_AUTO"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                     self.mainWindowController.debugOpenDownloadSheet()
@@ -293,6 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(menu, L10n.t("Main.Topology.Reverse"), #selector(MainWindowController.reverseLines(_:)), "")
             menu.addItem(.separator())
             add(menu, L10n.t("Main.Menu.DataValidator") == "Main.Menu.DataValidator" ? "Data Validator…" : L10n.t("Main.Menu.DataValidator") + "…", #selector(MainWindowController.showDataValidator(_:)), "")
+            add(menu, L10n.t("Osm.Accounts.Title"), #selector(MainWindowController.showAccounts(_:)), "")
             menu.addItem(.separator())
             add(menu, L10n.t("Common.Settings") + "…", #selector(MainWindowController.openSettings(_:)), ",")
         }

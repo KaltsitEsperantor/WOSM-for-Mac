@@ -219,8 +219,20 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
       gesture hint + attribution link, Nominatim place search with fit-to-bounds, standard API
       download with 400/413/414 Overpass fallback, indeterminate progress, cancel/canceling state,
       discard-changes confirmation, error mapping and document replacement
-- [ ] Upload / changesets / `.osc` serializer / revert / accounts / OAuth 2.0 (specs 05, 08 ready)
-- [ ] BetterID AI tag suggestions, update check, startup diagnostics
+- [x] Upload: `OsmDocumentSync` (node move/reuse/pruning), `OsmChangeSerializer` (`.osc` build, diffResult
+      parse/validate, full + partial application), `OsmChangeUploadCoordinator` (single / chunked /
+      individual strategies, phase-ordered batching, 413 split, gzip retry via ObjC, changeset bbox
+      rotation, partial history apply, progress + logs), `OsmRelationCompleteness` + incomplete-relation
+      confirmation, BetterID AI changeset summary (`BetterIdAiClient.summarizeChanges`)
+- [x] Accounts & OAuth 2.0: `OsmAccountStore` (`osm.accounts.json` compatible) + Keychain credential store
+      (ObjC `WOSMKeychain`), `OAuth20Service` PKCE S256 with ObjC loopback HTTP server, authorize browser
+      open via ObjC, account manager window (list, form, basic / OAuth, validate, save, activate, delete)
+- [x] Revert: `OsmRevertService` (prepare current/history state checks, inverse change XML, upload with
+      revert changeset + close semantics) and revert window (review list, confirm, statuses)
+- [x] Upload window (`OsmUploadWindowController`): create/modify/delete lists, comment + AI, source,
+      review request, strategy + chunk size, incomplete-relation warning, Edit raw ID metadata dialog,
+      upload error panel (401/403)
+- [ ] BetterID AI tag suggestions UI, update check, startup diagnostics, CLI `download`/`changeset`/`upload`
 
 ### UI
 - [x] AppKit main window replicating the original layout: icon toolbar (Lucide SVGs, same icon
@@ -244,13 +256,13 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
 ### Ecosystem
 - [x] CLI subset: `help`, `--version`, `import`, `convert` (`--input/--output/--projection/--wkt`)
 - [ ] Plugins (manifest/JSON5, installer, trust store, process/native transports) — design in spec 09
-- [ ] Full CLI (`download`, `changeset`, `upload`)
+- [ ] CLI `download` / `changeset` / `upload` subcommands (core services exist)
 - [x] JOSM preset catalog: `defaultpresets.xml` parser (groups, chunks/references, item/key/text/
       combo/check fields), search, localized names, preset browser window (apply fixed tags to the
       selection, ⇧⌘B)
-- [x] Tests: 84 XCTest cases covering geo math, projections, tile layout/source/validation,
-      settings, themes, formats (including generated PBF/Shapefile fixtures), editing session,
-      validation, preset catalog
+- [x] Tests: upload core (change XML build/diff, moved-vertex/node-reuse sync, diffResult
+      mappings/coverage, full apply, batch phases + reference remap), account store/validation,
+      credential headers, PKCE vector (16 new tests)
 
 ### Known deviations / fixes vs the original source
 - Null arrays in `settings.json` are treated as empty instead of discarding the whole file.

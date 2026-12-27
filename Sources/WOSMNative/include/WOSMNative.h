@@ -4,3 +4,7 @@
 #import "WOSMZipArchive.h"
 #import "WOSMDigest.h"
 #import "WOSMImageDecoder.h"
+#import "WOSMKeychain.h"
+#import "WOSMGzip.h"
+#import "WOSMLoopbackServer.h"
+#import "WOSMSystem.h"
