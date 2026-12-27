@@ -160,54 +160,93 @@ Rules:
 Implementers must read the spec for their subsystem. When the spec and the original source
 disagree, the original source wins; note the fix in the spec.
 
-## Implementation phases & status
+## Implementation status
 
-Keep this checklist updated as work lands (`[x]`).
+Legend: `[x]` implemented and covered by build/tests or a smoke run; `[~]` partial / simplified
+compared with the original; `[ ]` not yet ported (design in the matching spec).
 
-### Phase 1 — Foundation
+### Foundation
 - [x] Build chain: SwiftPM, ObjC target, 10.13 target, embedded Swift runtime, `build-app.sh`
-- [x] Resources: localization JSON conversion, presets assets, built-in themes
+- [x] Resources: localization JSON (10 languages), presets assets, built-in themes, app icon
 - [x] Core models: GeoPoint/GeoBounds/MapFeature/OsmDataset/MapDocument/SpatialIndex/Filters/Issues
-- [x] Geo: GeoConverter, GeoMeasurement, LocalMetricFrame, CoordinateDisplayFormatter
-- [ ] ProjectionService + MapDisplayTransform
-- [ ] LocalizationService (L10n) + ThemeService/ThemeDefinition/ThemeCatalog/ThemePackageInstaller
-- [ ] AppPaths, Logger, AppSettingsService (+ save controller, settings field parser), AtomicFile
-- [ ] AppKit app shell: AppDelegate, menu bar, main window, theme-driven colors, status bar
+- [x] Geo: GeoConverter, GeoMeasurement, LocalMetricFrame, CoordinateDisplayFormatter, TileRenderLayout
+- [x] ProjectionService (WGS84, Web Mercator, CGCS2000 Mercator, ETRS89 UTM 32N/33N, WKT parser for
+      Transverse Mercator / Mercator 1SP+2SP / auxiliary sphere / Lambert Conformal Conic) and
+      MapDisplayTransform
+- [x] LocalizationService (L10n), PresetNameLocalizer
+- [x] AppPaths (`~/Library/Application Support/WOSM`, `~/Library/Caches/WOSM`, `~/Library/Logs/WOSM`),
+      AtomicFile, Logger (with redaction), AppSettings (schema-compatible load/save/ensureDefaults,
+      token sanitization, layer ordering), SettingsFieldParser
+- [x] ThemeService + ThemeDefinition/ThemePalette (system/light/dark + installed themes from
+      `Themes/`), palette used by all custom-drawn UI
+- [x] WOSMNative helpers: SHA-256/MD5, ZIP reader, gzip/zlib inflate, ImageIO decoder
 
-### Phase 2 — Map & tiles
-- [ ] TileService + tile URL templates + source safety + source naming + Bing metadata
-- [ ] Tile disk/memory cache, image loader/validator (ObjC native cache + ImageIO)
-- [ ] LayerService, LayerRenderPlanner, MapDataLayerSelectionService
-- [ ] MapCanvasView: pan/zoom, retina, tile drawing, parent-tile fallback, overlays
-- [ ] Vector rendering: styler, render planner, labels, point symbols, selection/hover, theming
+### Map & tiles
+- [x] TileSource parsing (`xyz:`, `tms:`, `bing:` validation, `wms:` rejection, `{-y}`, `{zoom}`,
+      WMTS placeholders), TileUrlTemplateExpander (`{s}`, `{switch}`, `{access_token}`, `{quadkey}`)
+- [x] TileDiskCache (identity hash, `.notile` markers, age/size trim), TileMemoryCache (LRU),
+      TileImageValidator (byte-level PNG/JPEG/GIF/BMP header validation), TileService
+      (HTTP fetch, no-tile ETag/MD5 signatures, parent-tile fallback, in-flight de-duplication)
+- [~] Tile orchestration: single active zoom with 12 requests per draw pass (no staging/promotion
+      layers, predictive prefetch, Bing metadata or auto max-zoom detection yet)
+- [x] Layers panel: visibility, opacity, add from presets, remove, rotate raster order, primary
+- [x] Vector styling: feature classification, light/dark paint tables, casing, dashes, labels
+- [ ] Reference images, seasonal animation layer
 
-### Phase 3 — Vector data & editing
-- [ ] Spatial formats: GeoJSON, OSM XML, OSM PBF, Shapefile, GML, KML/KMZ, GPX + export
-- [ ] OsmChangeSerializer (.osc), DocumentExportPathService, DocumentBackupService, AtomicFile
-- [ ] MapEditService, EditCommands, EditCommandStack (undo/redo)
-- [ ] TopologyEditService, VertexEditService, NodeJoinService, GeometryAlignService,
-      BuildingRectangleService, BezierPenPath, DrawSnapService, SimilarFeatureSelector
-- [ ] VectorMapInteraction state machine + hit testing; keyboard command parser
-- [ ] ValidationService + rules; FeatureFilterService; FeatureSearchService; measurement
+### Vector data & editing
+- [x] Import: GeoJSON, OSM XML, OSM PBF, Shapefile (.shp/.dbf/.prj/.cpg), KML, KMZ, GML, GPX
+- [x] Save: GeoJSON, OSM XML, GPX, KML, GML (atomic writes, optional `.bak` copy)
+- [x] Editing session: add/delete, selection (single/additive/box), copy/cut/paste/paste tags/
+      duplicate, hide/show all, undo/redo stack, draft line/area lifecycle, vertex insert/delete/
+      drag with shared-vertex propagation, move/rotate with live preview, typed commands `r<deg>`,
+      `mx<n>y<n>` (decimetres)
+- [x] Geometry tools: orthogonalize, align in circle, align in line, distribute, mirror east-west,
+      create circle from two vertices, simplify (Douglas-Peucker), reverse
+- [x] Data validation: untagged, invalid coordinates, duplicate consecutive points, unclosed
+      polygon, degenerate polygon, empty geometry (+ validator window with select & zoom)
+- [~] Snapping: vertex/segment snapping while drawing; shared-node insertion on segments is
+      approximated by coordinate assignment; magic wand / quick-select / pen / building tool /
+      extrude / join / split / combine not ported yet
+- [x] Feature search field, labels, status bar (coordinates, length, area, selection count)
 
-### Phase 4 — UI: main window & panels
-- [ ] Main window: menus, toolbar, panels (layers, features, tags, presets), status bar, notifications
-- [ ] Tag editor panel with autocomplete; presets panel + preset toolbar
-- [ ] Feature tags dialog, relation editor, data validator dialog, layers dialog
-- [ ] Settings window (general, appearance/theme editor, data/projection, imagery, language, plugins)
-- [ ] Welcome window, help window, presets apply dialog, preset toolbar setup, theme editor
+### OSM workflows
+- [x] Download by bounding box from the OSM API (0.25 deg² cap) with a dialog prefilled from the
+      viewport and Nominatim place search
+- [ ] Upload / changesets / `.osc` serializer / revert / accounts / OAuth 2.0 (specs 05, 08 ready)
+- [ ] BetterID AI tag suggestions, update check, startup diagnostics
 
-### Phase 5 — OSM workflows
-- [ ] OsmApiClient, OAuth20Service, OsmAuthentication, OsmAccountStore (Keychain)
-- [ ] Download / upload / revert dialogs and coordinators; incomplete relations follow-up
-- [ ] Place search, BetterID AI client + tag suggestion UI, update check, startup diagnostics
-- [ ] Rest reminders, seasonal events, notifications
+### UI
+- [x] AppKit main window: menu bar, toolbar, map canvas, right panel (layers/features/tags),
+      status bar, themed palette (system/light/dark)
+- [x] Settings sheet: language, theme, imagery sources (name/URL/zooms/attribution/access token),
+      default import projection + custom WKT
+- [x] Help window, About, data validator window, OSM download sheet
+- [x] Localization: 10 original languages (system + 9 explicit), live switch for dialogs/menus
+      (some panel captions remain English)
+- [~] Settings: subset of tabs (no appearance/theme editor, presets toolbar setup, plugins page,
+      accounts); dialog "OK" persists immediately
+- [ ] Welcome / startup splash, relation editor, layers window, preset apply/toolbar windows,
+      theme package import UI, plugins window, Python terminal
 
-### Phase 6 — Ecosystem
-- [ ] Plugin system: manifest, installer, fingerprint, trust store, process + native transports,
-      RPC runtime, sandboxing, Python/Java locators
-- [ ] CLI commands: help, import, convert, download, changeset, upload, gui
-- [ ] App icon (.icns), bundle metadata, README, CI workflow for macOS
+### Ecosystem
+- [x] CLI subset: `help`, `--version`, `import`, `convert` (`--input/--output/--projection/--wkt`)
+- [ ] Plugins (manifest/JSON5, installer, trust store, process/native transports) — design in spec 09
+- [ ] Full CLI (`download`, `changeset`, `upload`)
+- [x] Tests: 80 XCTest cases covering geo math, projections, tile layout/source/validation,
+      settings, themes, formats (including generated PBF/Shapefile fixtures), editing session,
+      validation
+
+### Known deviations / fixes vs the original source
+- Null arrays in `settings.json` are treated as empty instead of discarding the whole file.
+- `TileDiskCache` lives under `~/Library/Caches/WOSM/Tiles` (spec 05 proposal; spec 03 alternatives
+  noted) and the cache identity salt keeps the original `WPF-OpenStreetmap-Editor/1.0` UA token so
+  the OSM volunteer cache bucket is shared with the Windows app.
+- GeoPoint JSON keeps PascalCase `Longitude`/`Latitude` keys; settings use the original PascalCase
+  schema. The settings encoder writes indented JSON without escaped slashes.
+- Save/import run on a background queue using a document snapshot; the live document is updated on
+  the main thread after the save succeeds.
+- macOS 10.13 has no system dark mode: the "system" theme resolves to light there, dark on 10.14+
+  when the OS appearance is dark (re-evaluated on screen parameter changes).
 
 ## Notes on testing
 

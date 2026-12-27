@@ -21,6 +21,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private var downloadController: OSMDownloadController?
     private var settingsController: SettingsWindowController?
     private var helpController: HelpWindowController?
+    private var validatorController: DataValidatorWindowController?
     private var currentHoverGeo: GeoPoint?
 
     init(settings: AppSettings) {
@@ -763,6 +764,34 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         } else {
             alert.runModal()
         }
+    }
+
+    @objc func showDataValidator(_ sender: Any?) {
+        if validatorController == nil {
+            let controller = DataValidatorWindowController(session: session)
+            controller.onSelectFeature = { [weak self] featureId in self?.selectAndZoom(toFeatureId: featureId) }
+            validatorController = controller
+        }
+        validatorController?.reload()
+        validatorController?.showWindow(nil)
+        validatorController?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Selects a feature by document id and centers the map on it.
+    func selectAndZoom(toFeatureId id: String) {
+        guard let feature = session.activeLayer.features.first(where: { $0.id == id }) else { return }
+        session.select(feature, additive: false)
+        let bounds = feature.bounds
+        if bounds.isValid {
+            let center = bounds.center
+            canvas.centerLat = center.latitude
+            canvas.centerLon = center.longitude
+            canvas.needsDisplay = true
+            canvas.zoom = max(canvas.zoom, 16)
+            canvas.needsDisplay = true
+            canvasViewportDidChange()
+        }
+        window?.makeFirstResponder(canvas)
     }
 
     @objc func showHelp(_ sender: Any?) {

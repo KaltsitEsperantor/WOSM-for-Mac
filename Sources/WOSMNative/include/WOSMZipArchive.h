@@ -14,4 +14,8 @@ FOUNDATION_EXPORT NSArray<NSDictionary<NSString *, id> *> * _Nullable WOSMZipRea
 /// Decompresses gzip data, refusing output larger than `maxOutputSize`.
 FOUNDATION_EXPORT NSData * _Nullable WOSMGunzip(NSData *gzipped, NSUInteger maxOutputSize, NSError * _Nullable * _Nullable error);
 
+/// Decompresses a raw zlib stream (RFC 1950, used by OSM PBF blobs), refusing output larger
+/// than `maxOutputSize`.
+FOUNDATION_EXPORT NSData * _Nullable WOSMZlibInflate(NSData *compressed, NSUInteger maxOutputSize, NSError * _Nullable * _Nullable error);
+
 NS_ASSUME_NONNULL_END

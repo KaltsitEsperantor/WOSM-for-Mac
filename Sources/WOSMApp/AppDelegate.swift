@@ -191,6 +191,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(menu, L10n.t("Main.Topology.Simplify"), #selector(MainWindowController.simplify(_:)), "")
             add(menu, L10n.t("Main.Topology.Reverse"), #selector(MainWindowController.reverseLines(_:)), "")
             menu.addItem(.separator())
+            add(menu, L10n.t("Main.Menu.DataValidator") == "Main.Menu.DataValidator" ? "Data Validator…" : L10n.t("Main.Menu.DataValidator") + "…", #selector(MainWindowController.showDataValidator(_:)), "")
+            menu.addItem(.separator())
             add(menu, L10n.t("Common.Settings") + "…", #selector(MainWindowController.openSettings(_:)), ",")
         }
 

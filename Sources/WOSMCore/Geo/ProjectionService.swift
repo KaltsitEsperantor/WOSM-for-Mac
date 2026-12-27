@@ -172,6 +172,17 @@ public enum ProjectionService {
         }
     }
 
+    /// Builds an import transform from a WKT coordinate system string (e.g. a Shapefile `.prj`).
+    public static func createImportTransform(wkt: String) throws -> (Double, Double) throws -> GeoPoint {
+        let text = wkt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw ProjectionError.missingWkt }
+        let crs = try WKTParser.parse(text)
+        return { x, y in
+            let wgs = crs.toWGS84(x, y)
+            return try validatePoint(longitude: wgs.lon, latitude: wgs.lat)
+        }
+    }
+
     /// Rejects points outside the valid longitude/latitude range.
     public static func validatePoint(longitude: Double, latitude: Double) throws -> GeoPoint {
         let point = GeoPoint(longitude: longitude, latitude: latitude)

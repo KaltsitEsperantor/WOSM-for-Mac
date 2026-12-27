@@ -81,15 +81,15 @@ public enum SpatialDataService {
         case .gml:
             document = makeDocument(features: try GmlSpatialFormat.read(data: data, options: options, progress: progress))
         case .osmPbf:
-            throw SpatialDataError.unsupportedFormat("OpenStreetMap PBF (.pbf) import is not available in this build. Convert the file to .osm XML first.")
+            document = try OsmPbfFormat.read(data: data, options: options, progress: progress)
         case .shapefile:
-            throw SpatialDataError.unsupportedFormat("Shapefile import is not available in this build. Convert the file to GeoJSON first.")
+            document = makeDocument(features: try ShapefileSpatialFormat.read(path: fullPath, options: options, progress: progress))
         }
         document.name = (fullPath as NSString).lastPathComponent
         document.sourcePath = fullPath
         document.sourceFormat = format
         document.skippedFeatureCount = 0
-        document.markClean(compactOsmHistory: format == .osmXml)
+        document.markClean(compactOsmHistory: format == .osmXml || format == .osmPbf)
         document.markContentChanged()
         return document
     }

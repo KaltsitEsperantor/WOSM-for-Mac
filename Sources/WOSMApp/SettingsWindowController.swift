@@ -23,6 +23,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
     private let addSourceButton = NSButton()
     private let removeSourceButton = NSButton()
     private var isSyncing = false
+    private var editingSource: TileSourcePreset?
 
     private let projectionPopup = NSPopUpButton()
     private let customWktField = NSTextField()
@@ -330,6 +331,8 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !isSyncing else { return }
+        // Persist edits of the previously shown source before switching the form.
+        commitSelectedSourceFields()
         loadSelectedSourceFields()
     }
 
@@ -343,9 +346,11 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         isSyncing = true
         defer { isSyncing = false }
         guard let source = selectedSource else {
+            editingSource = nil
             for f in [sourceNameField, sourceUrlField, sourceMapZoomField, sourceImageZoomField, sourceAttributionField, sourceAttributionUrlField, sourceTokenField] { f.stringValue = ""; f.isEnabled = false }
             return
         }
+        editingSource = source
         for f in [sourceNameField, sourceUrlField, sourceMapZoomField, sourceImageZoomField, sourceAttributionField, sourceAttributionUrlField, sourceTokenField] { f.isEnabled = true }
         sourceNameField.stringValue = source.name
         sourceUrlField.stringValue = source.source
@@ -357,9 +362,9 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         setActiveButton.isEnabled = source.name != settings.activeSourceName
     }
 
-    /// Copies the form fields back into the selected source preset.
+    /// Copies the form fields back into the source preset currently shown in the form.
     private func commitSelectedSourceFields() {
-        guard let source = selectedSource else { return }
+        guard let source = editingSource else { return }
         let newName = sourceNameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let oldName = source.name
         if !newName.isEmpty { source.name = newName }

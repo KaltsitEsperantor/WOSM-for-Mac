@@ -89,6 +89,63 @@ NSData *WOSMGunzip(NSData *gzipped, NSUInteger maxOutputSize, NSError **error) {
     return WOSMInflateRaw(gzipped.bytes, gzipped.length, 0, maxOutputSize, YES, error);
 }
 
+static NSData *WOSMInflateZlib(const uint8_t *src, NSUInteger srcLength, NSUInteger maxSize, NSError **error) {
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    if (inflateInit(&stream) != Z_OK) {
+        if (error) *error = WOSMZipError(@"Could not initialize decompressor");
+        return nil;
+    }
+    stream.next_in = (Bytef *)src;
+    stream.avail_in = (uInt)MIN(srcLength, (NSUInteger)UINT_MAX);
+    NSUInteger capacity = MIN(maxSize, (NSUInteger)65536);
+    NSMutableData *output = [NSMutableData dataWithLength:capacity];
+    NSUInteger total = 0;
+    int status = Z_OK;
+    while (status != Z_STREAM_END) {
+        if (total == capacity) {
+            if (capacity >= maxSize) {
+                inflateEnd(&stream);
+                if (error) *error = WOSMZipError(@"Decompressed data exceeds the allowed size");
+                return nil;
+            }
+            NSUInteger newCapacity = MIN(capacity * 2, maxSize);
+            [output setLength:newCapacity];
+            capacity = newCapacity;
+        }
+        if (stream.avail_in == 0 && srcLength > stream.total_in) {
+            NSUInteger remaining = srcLength - (NSUInteger)stream.total_in;
+            stream.next_in = (Bytef *)(src + stream.total_in);
+            stream.avail_in = (uInt)MIN(remaining, (NSUInteger)UINT_MAX);
+        }
+        stream.next_out = (Bytef *)output.mutableBytes + total;
+        stream.avail_out = (uInt)MIN(capacity - total, (NSUInteger)UINT_MAX);
+        status = inflate(&stream, Z_NO_FLUSH);
+        total = (NSUInteger)stream.total_out;
+        if (status != Z_OK && status != Z_STREAM_END) {
+            inflateEnd(&stream);
+            if (error) *error = WOSMZipError(@"Invalid zlib data");
+            return nil;
+        }
+        if (status != Z_STREAM_END && stream.avail_in == 0 && (NSUInteger)stream.total_in >= srcLength) {
+            inflateEnd(&stream);
+            if (error) *error = WOSMZipError(@"Truncated zlib data");
+            return nil;
+        }
+    }
+    inflateEnd(&stream);
+    [output setLength:total];
+    return output;
+}
+
+NSData *WOSMZlibInflate(NSData *compressed, NSUInteger maxOutputSize, NSError **error) {
+    if (compressed.length == 0) {
+        if (error) *error = WOSMZipError(@"Empty zlib data");
+        return nil;
+    }
+    return WOSMInflateZlib(compressed.bytes, compressed.length, maxOutputSize, error);
+}
+
 NSArray<NSDictionary<NSString *, id> *> *WOSMZipReadEntries(NSData *archive, NSUInteger maxEntrySize, NSUInteger maxEntries, NSError **error) {
     const uint8_t *bytes = archive.bytes;
     NSUInteger length = archive.length;
