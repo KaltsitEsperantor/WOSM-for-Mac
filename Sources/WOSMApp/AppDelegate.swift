@@ -67,6 +67,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self.mainWindowController.debugDownloadController?.debugSetSelection(bounds)
                     }
                 }
+                if let rectText = env["WOSM_DOWNLOAD_SCREEN_RECT"] {
+                    let parts = rectText.split(separator: ",").compactMap { Double($0) }
+                    if parts.count == 4 {
+                        let rect = NSRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                            self.mainWindowController.debugDownloadController?.debugSetSelection(screenRect: rect)
+                        }
+                    }
+                }
                 if env["WOSM_DOWNLOAD_AUTO"] == "1" {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
                         self.mainWindowController.debugDownloadController?.debugStartDownload()

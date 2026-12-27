@@ -408,6 +408,10 @@ final class OSMDownloadController: NSWindowController, NSWindowDelegate, NSTextF
     }
 
     /// Developer/CI hooks used by the snapshot harness.
+    func debugSetSelection(screenRect rect: NSRect) {
+        mapView.debugSetSelection(screenRect: rect)
+    }
+
     func debugSetSelection(_ bounds: GeoBounds) {
         selectedBounds = bounds
         mapView.debugSetSelection(bounds)

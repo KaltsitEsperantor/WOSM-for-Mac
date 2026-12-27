@@ -120,9 +120,9 @@ final class OsmDownloadMapView: NSView {
         let nw = geoPoint(forScreen: CGPoint(x: rect.minX, y: rect.minY))
         let se = geoPoint(forScreen: CGPoint(x: rect.maxX, y: rect.maxY))
         return GeoBounds(
-            minLongitude: min(max(nw.longitude, se.longitude), 180),
+            minLongitude: max(min(nw.longitude, se.longitude), -180),
             minLatitude: max(min(nw.latitude, se.latitude), -90),
-            maxLongitude: max(min(nw.longitude, se.longitude), -180),
+            maxLongitude: min(max(nw.longitude, se.longitude), 180),
             maxLatitude: min(max(nw.latitude, se.latitude), 90))
     }
 
@@ -199,6 +199,11 @@ final class OsmDownloadMapView: NSView {
         onZoomChanged?(zoom)
         needsDisplay = true
         requestTiles()
+    }
+
+    /// Developer/CI hook: selects via a screen-space rectangle (exercises the drag path).
+    func debugSetSelection(screenRect rect: NSRect) {
+        debugSetSelection(bounds(forScreenRect: rect))
     }
 
     /// Developer/CI hook: selects the given bounds as if the user dragged a rectangle.
