@@ -256,6 +256,13 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
       (line distance, point size, six color modes, speed profile, heatmap blend/adjustment/target
       color), Tile sources (list with active marker, add/remove, all source fields + validation).
       The Layers card "Settings" button opens the Tile sources tab; ⌘, opens Appearance.
+- [x] Choosing the map (imagery) like the original: menu bar Imagery menu with "Imagery options…"
+      plus one item per configured tile source (disabled legacy sources show the original tooltip),
+      the Layers card "Add image" source picker (shared add semantics: reuse existing layer, insert
+      at top, apply source default visibility, preserve primary layer, save settings), and
+      Tools ▸ Layers… layer manager (480×420: URL + XYZ/TMS, saved `layers.json` list, Add / Remove
+      selected / Load selected, WMS rejection, `xyz:`/`tms:` prefix normalization, unique custom
+      source names and non-WGS84/proprietary source warnings)
 - [x] Map rendering parity: bridge/tunnel structure underlays, ford dashes, embankment/cutting
       terrain ticks, tunnel→surface→bridge depth order, hovered/selection/vertex-handle overlays,
       name/ref labels (shield only for refs), and the orange downloaded-area overlay (#F08A24 hatch
@@ -279,7 +286,7 @@ compared with the original; `[ ]` not yet ported (design in the matching spec).
       mappings/coverage, full apply, batch phases + reference remap), account store/validation,
       credential headers, PKCE vector, presets (catalog, XML counts, patch command, toolbar,
       icons, autocomplete), vector style classification/modifiers and theme editing
-      (121 total)
+      (124 total)
 
 ### Known deviations / fixes vs the original source
 - Null arrays in `settings.json` are treated as empty instead of discarding the whole file.

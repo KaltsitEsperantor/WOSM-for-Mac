@@ -15,6 +15,8 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
     var onApplyPreset: ((TagPreset) -> Void)?
     /// Pins a preset to the main toolbar.
     var onPinPreset: ((TagPreset) -> Void)?
+    /// Adds the named tile source from Settings as an imagery layer ("choose map" from the Layers card).
+    var onAddImagerySource: ((String) -> Void)?
 
     private let session: EditorSession
     private let settings: AppSettings
@@ -732,12 +734,16 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     // MARK: - Layers actions
 
+    /// "添加图片" menu: lists the configured tile sources so the user can choose which map to show.
     @objc private func showAddImageryMenu(_ sender: NSButton) {
         let menu = NSMenu()
-        for (index, source) in settings.tileSources.enumerated() where source.isVisible {
+        for (index, source) in settings.tileSources.enumerated() {
             let item = NSMenuItem(title: source.name, action: #selector(addImageryFromMenu(_:)), keyEquivalent: "")
             item.target = self
             item.tag = index
+            let supported = (try? TileSource(preset: source)) != nil
+            item.isEnabled = supported
+            if !supported { item.toolTip = L10n.t("Main.UnsupportedLegacySource") }
             menu.addItem(item)
         }
         if menu.items.isEmpty {
@@ -750,12 +756,7 @@ final class RightPanelView: NSObject, NSTableViewDataSource, NSTableViewDelegate
     @objc private func addImageryFromMenu(_ sender: NSMenuItem) {
         let sources = settings.tileSources
         guard sources.indices.contains(sender.tag) else { return }
-        let layer = MapImageLayer.fromSource(sources[sender.tag])
-        layer.isPrimary = false
-        // Index 0 renders on top; append below the existing stack like the original list does.
-        settings.imageLayers.insert(layer, at: min(1, settings.imageLayers.count))
-        onLayersChanged?()
-        reloadLayers()
+        onAddImagerySource?(sources[sender.tag].name)
     }
 
     @objc private func openSettings(_ sender: Any?) {

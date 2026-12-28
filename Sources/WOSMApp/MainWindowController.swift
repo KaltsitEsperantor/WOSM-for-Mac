@@ -139,6 +139,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private let tileFailureThreshold = 3
     private var downloadController: OSMDownloadController?
     private var settingsController: SettingsWindowController?
+    private var layersController: LayersWindowController?
     private var helpController: HelpWindowController?
     private var validatorController: DataValidatorWindowController?
     private var presetApplyController: PresetApplyWindowController?
@@ -255,6 +256,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
         panel.onStatus = { [weak self] message in self?.showStatus(message) }
         panel.onOpenSettings = { [weak self] in self?.openSettings(section: .sources) }
+        panel.onAddImagerySource = { [weak self] name in self?.addImagerySource(named: name) }
         panel.onApplyPreset = { [weak self] preset in self?.applyPresetToSelection(preset) }
         panel.onPinPreset = { [weak self] preset in self?.pinPreset(preset) }
 
@@ -1562,6 +1564,127 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     @objc func simplify(_ sender: Any?) { session.simplifySelected(); showStatus("Simplified selection") }
     @objc func reverseLines(_ sender: Any?) { session.reverseSelected(); showStatus("Reversed selection") }
 
+    // MARK: - Imagery sources and layer manager
+
+    /// Imagery ▸ Imagery options…: opens the Tile sources tab of the settings window.
+    @objc func imageryOptions(_ sender: Any?) {
+        openSettings(section: .sources)
+    }
+
+    /// Imagery ▸ <source>: adds the chosen tile source as an imagery layer.
+    @objc func addImagerySourceMenuItem(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        addImagerySource(named: name)
+    }
+
+    func addImagerySource(named name: String) {
+        guard let source = settings.tileSources.first(where: { $0.name == name }) else { return }
+        addImageLayer(source)
+    }
+
+    /// Adds a tile source as an imagery layer (reusing an existing layer for the same source): inserted at
+    /// index 0 with the source's default visibility, the current primary layer is preserved, settings are saved.
+    func addImageLayer(_ source: TileSourcePreset) {
+        let resolved = settings.tileSources.first { $0 === source }
+            ?? settings.tileSources.first { $0.name == source.name }
+            ?? source
+        guard (try? TileSource(preset: resolved)) != nil else {
+            showOsmAlert(title: L10n.t("Common.Warning"), message: L10n.t("Main.UnsupportedLegacySource"), style: .warning)
+            return
+        }
+        var layer = settings.imageLayers.first {
+            $0.kind == .raster && !$0.isReferenceImage
+                && ($0.sourceName == resolved.name || (!resolved.source.isEmpty && $0.source == resolved.source))
+        }
+        if layer == nil {
+            let created = MapImageLayer.fromSource(resolved)
+            created.isVisible = resolved.isVisible
+            settings.imageLayers.insert(created, at: 0)
+            layer = created
+        }
+        AppSettingsService.ensureDefaults(settings)
+        AppSettingsService.save(settings)
+        applySettingsToCanvas()
+        panel.reloadLayers()
+        updateActiveLayerLabel()
+        canvas.needsDisplay = true
+        updateStatusSummary()
+    }
+
+    /// Tools ▸ Layers…: modal layer manager for adding/removing/loading custom XYZ/TMS layer URLs.
+    @objc func showLayersWindow(_ sender: Any?) {
+        guard layersController == nil, let window = window, window.attachedSheet == nil else { return }
+        let controller = LayersWindowController()
+        guard let sheet = controller.window else { return }
+        layersController = controller
+        window.beginSheet(sheet) { [weak self, weak controller] response in
+            guard let self = self else { return }
+            let pending = controller?.pendingLoad
+            self.layersController = nil
+            guard response == .OK, let load = pending, !load.url.isEmpty else { return }
+            if load.type.isEmpty {
+                self.loadMapFromUrl(load.url)
+            } else {
+                self.loadLayer(type: load.type, url: load.url)
+            }
+        }
+    }
+
+    /// Loads a map from an imagery URL (blank type prefix → XYZ, matching the original `LoadMapFromUrl`).
+    func loadMapFromUrl(_ url: String) {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let source = getOrCreateCustomSource(baseName: L10n.t("Main.CustomSource"), sourceUrl: trimmed)
+        addImageLayer(source)
+    }
+
+    /// Loads a layer with a type prefix (XYZ/TMS) and URL (`LoadLayer` in the original).
+    func loadLayer(type: String, url: String) {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let normalized = MainWindowController.normalizeLayerSource(type: type, url: trimmed)
+        let source = getOrCreateCustomSource(baseName: L10n.t("Main.CustomLayer"), sourceUrl: normalized)
+        addImageLayer(source)
+    }
+
+    /// Prepends `type:` (default `xyz`) when the URL starts with http(s):// and lower-cases the prefix.
+    static func normalizeLayerSource(type: String, url: String) -> String {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return trimmed }
+        let trimmedType = type.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = trimmedType.isEmpty ? "xyz" : trimmedType.lowercased()
+        return "\(prefix):\(trimmed)"
+    }
+
+    /// Reuses a tile source with the same URL or creates a unique-named custom source (with the
+    /// non-WGS84/proprietary safety warning), saves settings and refreshes the Imagery menu.
+    func getOrCreateCustomSource(baseName: String, sourceUrl: String) -> TileSourcePreset {
+        if let existing = settings.tileSources.first(where: { $0.source == sourceUrl }) { return existing }
+        let source = TileSourcePreset(
+            name: TileSourceNameService.createUniqueName(settings.tileSources, baseName: baseName),
+            source: sourceUrl,
+            mapMaxZoom: GeoConverter.maxZoom,
+            imageMaxZoom: GeoConverter.maxZoom,
+            isKnownSource: false,
+            attributionText: "",
+            attributionUrl: "",
+            isVisible: true)
+        let warning = TileSourceSafetyService.getWarningKind(name: source.name, source: source.source)
+        if warning != .none {
+            showOsmAlert(title: L10n.t("Common.Warning"), message: TileSourceSafetyService.getWarningMessage(warning), style: .warning)
+        }
+        settings.tileSources.append(source)
+        AppSettingsService.save(settings)
+        (NSApp.delegate as? AppDelegate)?.rebuildMenus()
+        return source
+    }
+
+    /// Developer/CI hook: opens the layer manager sheet for snapshot verification.
+    func debugOpenLayersWindow() {
+        showLayersWindow(nil)
+    }
+
     // MARK: - Settings / Help / dialogs
 
     @objc func openSettings(_ sender: Any?) {
@@ -1603,6 +1726,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         applyThemeToUI()
         panel.refreshAll()
         rebuildPresetToolbar()
+        (NSApp.delegate as? AppDelegate)?.rebuildMenus()
         canvas.clearTileCaches()
         updateWindowTitle()
         updateStatusSummary()

@@ -76,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     case "settingsData": self.mainWindowController.debugOpenSettings(section: .data)
                     case "settingsGps": self.mainWindowController.debugOpenSettings(section: .gpsPoints)
                     case "settingsSources": self.mainWindowController.debugOpenSettings(section: .sources)
+                    case "layers": self.mainWindowController.debugOpenLayersWindow()
                     default: break
                     }
                 }
@@ -315,6 +316,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(menu, L10n.t("Main.Menu.ImageryOrder") == "Main.Menu.ImageryOrder" ? "Rotate Imagery Order" : L10n.t("Main.Menu.ImageryOrder"), #selector(MainWindowController.rotateImageryOrder(_:)), "`", [.command, .shift])
         }
 
+        addMenu(L10n.t("Main.Menu.Imagery")) { menu in
+            add(menu, L10n.t("Main.Menu.ImageryOptions"), #selector(MainWindowController.imageryOptions(_:)), "")
+            menu.addItem(.separator())
+            for source in mainWindowController.settings.tileSources {
+                let item = NSMenuItem(title: source.name, action: #selector(MainWindowController.addImagerySourceMenuItem(_:)), keyEquivalent: "")
+                item.target = target
+                item.representedObject = source.name
+                let supported = (try? TileSource(preset: source)) != nil
+                item.isEnabled = supported
+                if !supported { item.toolTip = L10n.t("Main.UnsupportedLegacySource") }
+                menu.addItem(item)
+            }
+        }
+
         addMenu(L10n.t("Main.Menu.Tools")) { menu in
             add(menu, L10n.t("Main.Menu.PenTool") == "Main.Menu.PenTool" ? "Select" : "Select", #selector(MainWindowController.selectTool(_:)), "")
             add(menu, "Box Select", #selector(MainWindowController.boxSelectTool(_:)), "")
@@ -333,6 +348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(menu, L10n.t("Main.Topology.Simplify"), #selector(MainWindowController.simplify(_:)), "")
             add(menu, L10n.t("Main.Topology.Reverse"), #selector(MainWindowController.reverseLines(_:)), "")
             menu.addItem(.separator())
+            add(menu, L10n.t("Main.Menu.Layers"), #selector(MainWindowController.showLayersWindow(_:)), "")
             add(menu, L10n.t("Main.Menu.DataValidator") == "Main.Menu.DataValidator" ? "Data Validator…" : L10n.t("Main.Menu.DataValidator") + "…", #selector(MainWindowController.showDataValidator(_:)), "")
             add(menu, L10n.t("Osm.Accounts.Title"), #selector(MainWindowController.showAccounts(_:)), "")
             menu.addItem(.separator())
